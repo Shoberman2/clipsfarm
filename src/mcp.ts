@@ -9,6 +9,7 @@ import { nextPreviews } from "./preview.js";
 import { registerSignalTools } from "./signals.js";
 import { registerLiveTools } from "./live.js";
 import { noteRenderedClip, registerTasteTools } from "./taste.js";
+import { registerRoundupTools } from "./roundup.js";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${(e as Error).message}` }], isError: true });
@@ -17,7 +18,7 @@ const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error:
 // early with a jobId and the agent collects the rest via get_clips.
 const DEFAULT_WAIT = 40;
 
-interface Batch {
+export interface Batch {
   results: (ClipResult | undefined)[];
   done: number;
   all?: Promise<void>;
@@ -360,6 +361,7 @@ export async function startMcpServer(defaultOutDir: string) {
   registerSignalTools(server, defaultOutDir);
   registerLiveTools(server, defaultOutDir);
   registerTasteTools(server, defaultOutDir);
+  registerRoundupTools(server, defaultOutDir, { batches, respond, defaultWait: DEFAULT_WAIT });
 
   await server.connect(new StdioServerTransport());
 }

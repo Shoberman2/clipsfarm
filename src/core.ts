@@ -478,7 +478,7 @@ function isAbsolute(t: string | number): boolean {
   return typeof t === "string" && (/^now$/i.test(t.trim()) || /^\d{4}-\d{2}-\d{2}T/.test(t.trim()));
 }
 
-function checkLength(start: number, end: number, job: ClipJob) {
+export function checkLength(start: number, end: number, job: ClipJob) {
   if (!(end > start)) throw new Error(`end (${job.end}) must be after start (${job.start})`);
   if (end - start > MAX_CLIP_SEC)
     throw new Error(`Clip is ${Math.round(end - start)}s; max is ${MAX_CLIP_SEC}s (set CLIPSFARM_MAX_CLIP_SEC to raise; CLIPSWARM_MAX_CLIP_SEC is still accepted).`);
@@ -514,11 +514,16 @@ export async function createClip(job: ClipJob, outDir: string): Promise<ClipResu
  * from the video's metadata, never from the model, so it's always accurate.
  */
 export function descriptionText(description: string, r: Pick<ClipResult, "job" | "videoTitle" | "videoId" | "videoChannel" | "sourceStart" | "live">): string {
+  return `${description.trim()}\n\n${creditLine(r)}\n`;
+}
+
+/** `Source: "<video title>" by <channel> <link>`, the credit line `descriptionText` ends with. */
+export function creditLine(r: Pick<ClipResult, "job" | "videoTitle" | "videoId" | "videoChannel" | "sourceStart" | "live">): string {
   const link = r.videoId
     ? `https://www.youtube.com/watch?v=${r.videoId}${!r.live && r.sourceStart !== undefined ? `&t=${Math.floor(r.sourceStart)}s` : ""}`
     : r.job.url;
   const title = r.videoTitle ? `"${r.videoTitle.replace(/\s+/g, " ").trim()}"` : "the original video";
-  return `${description.trim()}\n\nSource: ${title}${r.videoChannel ? ` by ${r.videoChannel}` : ""} ${link}\n`;
+  return `Source: ${title}${r.videoChannel ? ` by ${r.videoChannel}` : ""} ${link}`;
 }
 
 async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
@@ -773,19 +778,27 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
   };
 }
 
+/** Extras for roundups: the source chip text, joinable audio, and an injectable plain-clip cutter (tests). */
+export interface ViralExtras {
+  /** Text for the source chip, or a function of the cut clip (its channel is known only after the cut). */
+  sourceLabel?: string | ((base: ClipResult) => string | undefined);
+  normalizeAudio?: boolean;
+  cut?: (job: ClipJob, outDir: string) => Promise<ClipResult>;
+}
+
 /**
  * Cuts a plain clip into a temp dir, gets word timings (YouTube captions for
  * VODs, local whisper.cpp for live streams or videos without captions), then
  * renders the 9:16 viral version.
  */
-async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult> {
+export async function createViralClip(job: ClipJob, outDir: string, extras: ViralExtras = {}): Promise<ClipResult> {
   const t0 = Date.now();
   let tmp: string | undefined;
   try {
     // Fail before downloading anything if the focus value is malformed.
     const focus = parseFocus(job.focus);
     tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-src-"));
-    const base = await cutClip({ ...job, style: "plain", vertical: false, label: "src", description: undefined }, tmp);
+    const base = await (extras.cut ?? cutClip)({ ...job, style: "plain", vertical: false, label: "src", description: undefined }, tmp);
     if (!base.ok) return { ...base, job, elapsedMs: Date.now() - t0 };
 
     const warnings: string[] = [];
@@ -840,6 +853,8 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
         trimStart: lead,
         layout: job.layout,
         focus,
+        sourceLabel: typeof extras.sourceLabel === "function" ? extras.sourceLabel(base) : extras.sourceLabel,
+        normalizeAudio: extras.normalizeAudio,
       }),
     );
     warnings.push(...rendered.warnings);

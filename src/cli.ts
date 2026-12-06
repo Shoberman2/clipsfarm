@@ -15,6 +15,7 @@ Usage:
       [--fix "from=to"]... [--no-autofix] [--no-preview] [--vertical] [--precise]
       [--layout fit|stack] [--focus left|center|right|x,y]
   clipsfarm batch <jobs.json> [--out dir]       Run many clips concurrently
+  clipsfarm roundup <job.json> [--out dir]      Join moments from several videos into one short (see below)
   clipsfarm info <url>                          Title, duration, chapters
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
   clipsfarm search <url> <query...>             Find where something is said
@@ -41,6 +42,8 @@ Watches (find new videos on a schedule and auto-clip them):
 jobs.json: [{ "url": "...", "start": "1:23", "end": "1:58", "label": "hook", "vertical": true }, ...]
   (viral jobs also take "corrections": [{"from": "invidious", "to": "NVIDIA's"}], "autoFix": false, "preview": false,
    "layout": "stack", "focus": "left" | {"x": 0.3, "y": 0.4})
+roundup job.json: { "title": "one header for all parts", "segments": [{ "url": "...", "start": "0:53", "end": "1:06", "source": "label" }, ...
+  2 to 12 segments, 180s at most], "description": "...", "label": "name", "layout": "stack" } (see examples/roundup.json)
 --layout stack (viral, widescreen videos): the whole frame on top, a close-up of the speaker below it. The close-up finds
 faces by itself; --focus left|center|right|x,y (fractions 0..1 of the frame) aims it by hand instead.
 --fix "open ai=OpenAI" fixes a caption word (repeat the flag, or separate pairs with ";"). Captions are also auto-corrected
@@ -116,6 +119,9 @@ async function main() {
       const jobs = JSON.parse(await readFile(pos[0], "utf8")) as ClipJob[];
       return report(await createClips(jobs, outDir), outDir);
     }
+
+    case "roundup":
+      return (await import("./roundup.js")).roundupCommand(pos, flags, outDir);
 
     case "setup":
       return setup();

@@ -39,6 +39,10 @@ export interface ViralOptions {
   layout?: "fit" | "stack";
   /** Stack only: aim the close-up by hand and skip face detection. */
   focus?: Focus;
+  /** A small chip in the top-left corner of the video frame saying where it comes from (roundups). Unset: nothing is drawn. */
+  sourceLabel?: string;
+  /** Output audio as AAC 48 kHz stereo, with silence when the source has none, so clips can be joined without re-encoding (roundups). */
+  normalizeAudio?: boolean;
 }
 
 /** What `renderViral` did besides writing the file. */
@@ -134,6 +138,33 @@ export function renderHeader(title: string): { png: Buffer; height: number } {
 <rect x="${x0}" y="${margin}" width="${cardW}" height="${cardH}" rx="30" fill="#fff" filter="url(#s)"/>
 <g fill="#111">${paths}</g></svg>`;
   return { png: png(svg), height };
+}
+
+const LABEL_SIZE = 30;
+const LABEL_PAD_X = 16;
+const LABEL_H = 52;
+/** Distance of the source label from the corner of the video frame. */
+export const LABEL_INSET = 20;
+
+/**
+ * The source chip: white text on a rounded, near-black box at 78% opacity.
+ * Wider than `maxW` is cut with an ellipsis. Undefined when nothing drawable is left.
+ */
+export function renderSourceLabel(text: string, maxW: number): { png: Buffer; width: number; height: number } | undefined {
+  let t = sanitize(text);
+  if (!t) return undefined;
+  const avail = Math.max(LABEL_SIZE, maxW - LABEL_PAD_X * 2);
+  if (measure(t, LABEL_SIZE) > avail) {
+    while (t.length > 1 && measure(t + "…", LABEL_SIZE) > avail) t = t.slice(0, -1).trimEnd();
+    t += "…";
+  }
+  const textW = measure(t, LABEL_SIZE);
+  const width = Math.ceil(textW + LABEL_PAD_X * 2);
+  const baseline = (LABEL_H + LABEL_SIZE * 0.7) / 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${LABEL_H}">
+<rect width="${width}" height="${LABEL_H}" rx="12" fill="#0a0a0a" fill-opacity="0.78"/>
+<path d="${pathAt(t, LABEL_PAD_X, baseline, LABEL_SIZE)}" fill="#fff"/></svg>`;
+  return { png: png(svg), width, height: LABEL_H };
 }
 
 const CAPTION_H = 360;
@@ -380,7 +411,14 @@ export function computeStackLayout(width: number, height: number, headerH: numbe
 }
 
 /** Composites a plain clip into the viral 9:16 format. */
-export async function renderViral(src: string, dest: string, words: Word[] | undefined, opts: ViralOptions): Promise<RenderOutcome> {
+export async function renderViral(
+  src: string,
+  dest: string,
+  words: Word[] | undefined,
+  opts: ViralOptions,
+  /** Runs ffmpeg; tests pass a recorder to look at the arguments. */
+  run: typeof exec = exec,
+): Promise<RenderOutcome> {
   const probed = await probe(src);
   const { width, height, hasAudio } = probed;
   const trim = Math.max(0, opts.trimStart ?? 0);
@@ -466,6 +504,15 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       last = `v${n++}`;
     }
 
+    // Roundups: where this part of the video comes from, inset in the corner of the video frame.
+    const chip = opts.sourceLabel ? renderSourceLabel(opts.sourceLabel, Math.round((stack ? stack.layout.fgW : fgW) * 0.6)) : undefined;
+    if (chip) {
+      await writeFile(path.join(tmp, "source.png"), chip.png);
+      inputs.push("-loop", "1", "-i", path.join(tmp, "source.png"));
+      filters.push(`[${last}][${n}:v]overlay=${(stack ? 0 : videoX) + LABEL_INSET}:${(stack ? stack.layout.videoTop : videoTop) + LABEL_INSET}:shortest=1[v${n}]`);
+      last = `v${n++}`;
+    }
+
     if (frames.length) {
       await writeFile(path.join(tmp, "blank.png"), png(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${CAPTION_H}"/>`));
       const accent = opts.accent ?? "#FFE600";
@@ -486,11 +533,20 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
     }
 
     filters.push(`[${last}]format=yuv420p[out]`);
-    await exec("ffmpeg", [
+    // Normalised audio: AAC 48 kHz stereo always, silence when the source has none.
+    let audio = hasAudio ? ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"] : [];
+    if (opts.normalizeAudio) {
+      if (hasAudio) audio.push("-af", "apad", "-ar", "48000", "-ac", "2"); // padded so the audio never ends before the video
+      else {
+        inputs.push("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo");
+        audio = ["-map", `${n}:a`, "-c:a", "aac", "-b:a", "160k"];
+      }
+    }
+    await run("ffmpeg", [
       "-y", "-loglevel", "error",
       ...inputs,
       "-filter_complex", filters.join(";"),
-      "-map", "[out]", ...(hasAudio ? ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"] : []),
+      "-map", "[out]", ...audio,
       ...(await videoEncoder()),
       "-t", duration.toFixed(3),
       "-movflags", "+faststart",

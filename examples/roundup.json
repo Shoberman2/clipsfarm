@@ -1,0 +1,35 @@
+{
+  "title": "Three moments mission control held its breath",
+  "label": "mission-control-breath",
+  "description": "Liftoff and touchdown, seen from mission control: Artemis I, Artemis II and the Mars 2020 landing.",
+  "segments": [
+    {
+      "url": "https://www.youtube.com/watch?v=mYTvg2abusc",
+      "start": "0:53",
+      "end": "1:06",
+      "source": "Artemis I, 2022"
+    },
+    {
+      "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+      "start": "0:25",
+      "end": "0:37",
+      "source": "Artemis II, 2026"
+    },
+    {
+      "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg",
+      "start": "3:02",
+      "end": "3:18",
+      "source": "Mars 2020",
+      "corrections": [
+        {
+          "from": "tengo delta",
+          "to": "Tango Delta"
+        },
+        {
+          "from": "tango confirmed",
+          "to": "touchdown confirmed"
+        }
+      ]
+    }
+  ]
+}
