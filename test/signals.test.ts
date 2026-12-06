@@ -164,9 +164,53 @@ test("neighbouring burst buckets become one lead", () => {
   assert.equal(leads[0].end, 325);
 });
 
+/** Steady chat (2 messages per 10 s slot) over 600 s with a long busy stretch: slots 30..40 at 12 messages, slot 34 at 30. */
+function longBurstChat(): string {
+  const lines: string[] = [];
+  for (let b = 0; b < 60; b++) if (b < 30 || b > 40) lines.push(chatLine(b * 10), chatLine(b * 10 + 1));
+  for (let b = 30; b <= 40; b++) for (let k = 0; k < (b === 34 ? 30 : 12); k++) lines.push(chatLine(b * 10 + k * 0.3));
+  return lines.join("\n");
+}
+
+test("chatBursts records the busiest slot of a chained burst group as its peak", () => {
+  const leads = s.chatBursts(s.parseChatOffsets(longBurstChat()), 600);
+  assert.equal(leads.length, 1);
+  assert.equal(leads[0].start, 280);
+  assert.equal(leads[0].end, 405);
+  assert.equal(leads[0].peak, 340);
+  // A single burst has its peak too.
+  assert.equal(s.chatBursts(s.parseChatOffsets(syntheticChat()), 600)[0].peak, 300);
+});
+
+test("a chat lead longer than 60 s says where it peaks; a short one keeps its text", () => {
+  const long = s.chatBursts(s.parseChatOffsets(longBurstChat()), 600)[0];
+  assert.match(long.evidence, /^chat ran at \d+(\.\d)?x its usual rate, busiest at 5:40$/);
+  const short = s.chatBursts(s.parseChatOffsets(syntheticChat()), 600)[0];
+  assert.match(short.evidence, /^chat ran at 1[0-9](\.\d)?x its usual rate$/);
+  // Over an hour in: h:mm:ss like the rest of the tool.
+  const hour = s.chatBursts(
+    s.parseChatOffsets(longBurstChat()).map((t) => t + 3600), 4300,
+  );
+  assert.match(hour[0].evidence, /busiest at 1:05:40$/);
+});
+
 // ---------- combining ----------
 
 const lead = (kind: "comments" | "chat" | "replays", start: number, end: number, score: number, evidence = kind) => ({ kind, start, end, score, evidence });
+
+test("combineLeads carries the chat peak to the signal; signals without chat have none", () => {
+  const out = s.combineLeads([
+    { ...lead("chat", 100, 300, 0.8, "chat busy, busiest at 3:00"), peak: 180 },
+    lead("replays", 150, 180, 0.7),
+    lead("comments", 600, 630, 0.6),
+  ]);
+  const merged = out.find((x) => x.kinds.includes("chat"))!;
+  assert.equal(merged.peak, 180);
+  assert.ok(merged.evidence.startsWith("chat busy, busiest at 3:00"));
+  const plain = out.find((x) => !x.kinds.includes("chat"))!;
+  assert.ok(!("peak" in plain));
+  assert.ok(!("peak" in s.combineLeads([lead("replays", 0, 30, 0.7)])[0]));
+});
 
 test("overlapping leads from different sources merge; two sources outrank any single source", () => {
   const merged = s.combineLeads([
@@ -332,6 +376,18 @@ test("the prompt lists audience signals where the replay sentence goes, and not 
   assert.match(p, /judge those spots by the rules below like any other moment/);
 });
 
+test("a signal with a chat peak gets the busiest second; lines without a peak are unchanged", () => {
+  const signals = [
+    { start: 3800, end: 4135, evidence: "chat ran at 10.6x its usual rate, busiest at 1:07:20; one of the most replayed parts", peak: 4040 },
+    { start: 751, end: 784, evidence: "12 comments point here" },
+  ];
+  const p = buildPickPrompt("My Video", segs, 900, 2, 45, [], undefined, signals);
+  assert.ok(p.includes("- 3800-4135: chat ran at 10.6x its usual rate, busiest at 1:07:20; one of the most replayed parts (busiest second: 4040)\n"));
+  assert.ok(p.includes("- 751-784: 12 comments point here\n"));
+  const without = buildPickPrompt("My Video", segs, 900, 2, 45, [], undefined, signals.map(({ peak: _peak, ...rest }) => rest));
+  assert.equal(p.replace(" (busiest second: 4040)", ""), without);
+});
+
 test("without signals the prompt is exactly what it was", () => {
   const plain = buildPickPrompt("My Video", segs, 900, 2, 45);
   assert.ok(!plain.includes("Spots viewers pointed at"));
@@ -364,6 +420,30 @@ test("momentsFromSignals takes the strongest non-overlapping signals, snapped to
   assert.deepEqual(m.map((x) => x.evidence), ["mid", "strongest"], "time order, weakest and overlapping dropped");
   assert.ok(Math.abs(m[0].start - 98.7) < 0.01, "start snapped to the caption line at 99");
   assert.ok(m.every((x) => x.end - x.start >= 8 && x.end - x.start <= 46));
+});
+
+test("momentsFromSignals cuts a long chat signal around its peak, and leaves short ones alone", () => {
+  // A 5-minute signal whose chat peaked late: the clip ends 10 s after the busiest slot starts and runs back 45 s.
+  const long = { ...sig(3800, 4135, 0.89, "countdown", ["chat"]), peak: 4040 };
+  const [m] = w.momentsFromSignals([long], [], 5000, 1, 45);
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) <= 0.5, `${got} is not near ${want}`); // the snap to caption lines adds a small pad
+  near(m.end, 4050);
+  near(m.start, 4005);
+  // Never before the signal's start, never past its end or the video's end.
+  const early = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 3810 }], [], 5000, 1, 45)[0];
+  near(early.start, 3800);
+  near(early.end, 3820);
+  const late = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 4130 }], [], 5000, 1, 45)[0];
+  near(late.end, 4135);
+  const tail = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 4130 }], [], 4120, 1, 45)[0];
+  near(tail.end, 4120);
+  // A signal no longer than the clip, with or without a peak, keeps today's rule: it starts where the signal starts.
+  const short = w.momentsFromSignals([{ ...sig(300, 333, 0.9, "short", ["chat"]), peak: 320 }], [], 1000, 1, 45)[0];
+  near(short.start, 300);
+  near(short.end, 333);
+  const noPeak = w.momentsFromSignals([sig(3800, 4135, 0.9, "no peak", ["chat"])], [], 5000, 1, 45)[0];
+  near(noPeak.start, 3800);
+  near(noPeak.end, 3845);
 });
 
 test('picker "audience" uses the signals and records why', async () => {
