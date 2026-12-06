@@ -19,6 +19,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { resolveTool } from "./tools.js";
 
 // ---------- pico port ----------
 
@@ -213,7 +214,8 @@ export async function decodeGrayFrames(
   const width = DETECT_WIDTH;
   const height = detectHeight(srcW, srcH);
   const frameBytes = width * height;
-  const p = spawn("ffmpeg", decodeArgs(src, trim, srcW, srcH), { stdio: ["ignore", "pipe", "pipe"] });
+  // The same ffmpeg the rest of clipsfarm runs: the system copy, or its own when none is installed.
+  const p = spawn(await resolveTool("ffmpeg"), decodeArgs(src, trim, srcW, srcH), { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   p.stderr.on("data", (d) => {
     // Keep the tail only: showinfo lines are small but a bad file can be chatty.
