@@ -5,6 +5,7 @@
   --accent: var(--ink); --accent-on: #FFFFFF;
   --ok: #1F7A4D; --warn: #B45309; --bad: #B4372F;
   --shadow: 0 1px 2px rgba(20,20,15,.04), 0 12px 32px rgba(20,20,15,.06);
+  --shadow-segment: 0 1px 2px rgba(20,20,15,.08), 0 1px 4px rgba(20,20,15,.06);
   --scrim: rgba(20,20,15,.32);
   color-scheme: light;
 }
@@ -14,6 +15,7 @@
   --accent: var(--ink); --accent-on: #0E0E10;
   --ok: #4CC38A; --warn: #F5A524; --bad: #F2555A;
   --shadow: 0 1px 2px rgba(0,0,0,.3), 0 12px 32px rgba(0,0,0,.4);
+  --shadow-segment: 0 1px 2px rgba(0,0,0,.35);
   --scrim: rgba(0,0,0,.6);
   color-scheme: dark;
 }
@@ -81,7 +83,8 @@ p { margin: 0; }
 .segmented button:hover { color: var(--ink); }
 .segmented button:active { transform: translateY(1px); }
 .segmented button[aria-selected="true"], .segmented button[aria-checked="true"] {
-  background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow);
+  /* A short shadow: the large one spills out under the track. */
+  background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-segment);
 }
 .segmented button:focus-visible { outline-offset: 2px; }
 

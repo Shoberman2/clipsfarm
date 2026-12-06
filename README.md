@@ -247,6 +247,27 @@ That is a past NASA launch broadcast. The first line says the chat ran at ten ti
 
 These are leads, not verdicts: read the transcript at that spot before cutting. Agents get the same lines from the `get_audience_signals` tool. In watches, `--picker audience` clips the strongest signals directly with no AI.
 
+## It learns what you keep
+
+Every clipping tool hands out one generic "virality score". clipsfarm remembers which clips you keep, which you kill and why, and how the ones you posted did, and feeds that back to whoever picks the next clips: the AI picker in your watches, or your own agent.
+
+Review clips on a small page that runs on your computer:
+
+```bash
+clipsfarm review              # opens the page in your browser; Ctrl+C stops it
+```
+
+It shows one clip at a time, with why it was picked and what viewers flagged there. Press **K** to keep, **X** to kill, **Space** to play, **Z** to undo. A short reason ("too slow to start") is saved with your choice. On the Kept tab, add the link where you posted a clip and clipsfarm reads its public view count (YouTube, TikTok, Instagram, X and others), so the picker can see what actually got views. Clips from watches and live follows show up by themselves.
+
+The page listens only on `127.0.0.1`, its address contains a random token, and it makes no request to anything outside your computer. Dark mode is in Settings.
+
+```bash
+clipsfarm taste               # what the picker is told about your taste, plus counts
+clipsfarm taste sync          # read view counts now (clips read in the last 6 hours are skipped; --force reads all)
+```
+
+The summary only starts once you have made 3 decisions. Everything is in `taste.json` in the data folder (`~/.clipsfarm`, or `CLIPSFARM_HOME`). Watches read it on every run and refresh up to 10 view counts first. Agents use the same memory through `get_taste`, `review_clip` and `sync_views`.
+
 ## How it works
 
 1. **Find the moment.** The agent calls `get_video_info`, `search_transcript` and `get_transcript`. Transcripts come from YouTube's captions via yt-dlp and are cached.
@@ -270,6 +291,7 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 | `get_audience_signals` | Where viewers pointed: timestamped comments, live-chat bursts and most-replayed parts, each with its evidence |
 | `create_clips` | Cuts many clips in parallel across any number of videos, live or not. Options: `style`, `title`, `captions`, `accent`, `background`, `layout`, `focus`, `corrections`, `autoFix`, `description`, `label`, `vertical`, `maxHeight`, `precise`. Returns a preview strip of each clip as an image |
 | `get_clips` | Collects results from a batch still rendering. `create_clips` returns after ~40s with a `jobId` so MCP clients' ~60s timeouts never kill long batches |
+| `get_taste`, `review_clip`, `sync_views` | What the user keeps, kills and posts: read it before picking, record a keep or kill with the user's reason, refresh view counts |
 | `create_watch`, `list_watches`, `delete_watch`, `run_watch` | Manage scheduled YouTube topic searches and optional automatic clipping |
 | `get_inbox`, `update_inbox_item`, `watch_scheduler` | Review videos that need an agent and manage the opt-in background scheduler |
 
@@ -286,6 +308,8 @@ clipsfarm batch jobs.json --out clips                             # many jobs at
 clipsfarm search <url> stay hungry
 clipsfarm transcript <url>
 clipsfarm signals <url>                                           # what viewers flagged, with the evidence
+clipsfarm review                                                  # keep or kill clips on a local page; picks learn from it
+clipsfarm taste                                                   # what has been learned so far
 clipsfarm setup                                                   # check tools, fetch what is missing
 ```
 
