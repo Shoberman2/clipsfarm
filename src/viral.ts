@@ -294,16 +294,16 @@ export function whisperSupportsCarry(bin: string): Promise<boolean> {
  * Word-level transcript of a local file with whisper.cpp, or undefined if
  * whisper isn't set up. Used for live streams and videos without captions.
  */
-export async function transcribeLocal(videoPath: string, prompt?: string): Promise<Word[] | undefined> {
+export async function transcribeLocal(videoPath: string, prompt?: string, signal?: AbortSignal): Promise<Word[] | undefined> {
   const bin = await findWhisper();
   if (!bin || !existsSync(WHISPER_MODEL)) return undefined;
   const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-asr-"));
   try {
     const wav = path.join(tmp, "a.wav");
-    await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav]);
+    await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], undefined, undefined, signal);
     const base = path.join(tmp, "out");
     // `prompt` (names from the video's metadata) nudges whisper toward the right spellings.
-    await exec(bin, whisperArgs(WHISPER_MODEL, wav, base, prompt, prompt ? await whisperSupportsCarry(bin) : false));
+    await exec(bin, whisperArgs(WHISPER_MODEL, wav, base, prompt, prompt ? await whisperSupportsCarry(bin) : false), undefined, undefined, signal);
     const json = JSON.parse(await readFile(`${base}.json`, "utf8")) as {
       transcription: { offsets: { from: number; to: number }; text: string }[];
     };

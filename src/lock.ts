@@ -21,6 +21,11 @@ export interface LockIo {
   random: () => number;
   /** Is a process with this id running on this machine? (`process.kill(pid, 0)`: no error or EPERM means yes.) */
   alive: (pid: number) => boolean;
+  /**
+   * On Windows a directory another caller has just removed stays "pending" for a moment, and `mkdir` or a write on
+   * that path fails with EPERM, EACCES or EBUSY instead of EEXIST or ENOENT: those mean "busy, try again".
+   */
+  windows: boolean;
 }
 
 const realIo: LockIo = {
@@ -43,6 +48,7 @@ const realIo: LockIo = {
       return codeOf(e) !== "ESRCH"; // EPERM: it exists, we may just not signal it
     }
   },
+  windows: process.platform === "win32",
 };
 
 const unique = () => `${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -94,6 +100,8 @@ function isStale(o: Owner, now: number, alive: (pid: number) => boolean): boolea
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException | undefined)?.code;
 const ignore = () => {};
+/** What Windows reports while a removed directory is still pending removal. */
+const WINDOWS_BUSY = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 /**
  * Runs `fn` while holding a lock directory `<dir>/<name>.lock`, so two processes
@@ -115,15 +123,26 @@ export async function withLock<T>(dir: string, name: string, fn: () => Promise<T
   const lock = path.join(dir, `${name}.lock`);
   const deadline = fs.now() + WAIT_MS;
   let mine: string;
+  /** The last "busy" error Windows gave (see `LockIo.windows`): thrown at the wait limit, so a real permission problem still shows as one. */
+  let busy: unknown;
+  const isBusy = (e: unknown) => fs.windows && WINDOWS_BUSY.has(codeOf(e) as string);
+  const backOff = () => fs.sleep(25 + Math.floor(fs.random() * 50));
   for (let i = 0; ; i++) {
-    if (i > 0 && (fs.now() > deadline || i > MAX_TURNS)) throw new Error(`Timed out waiting for ${lock}`);
+    if (i > 0 && (fs.now() > deadline || i > MAX_TURNS)) throw busy ?? new Error(`Timed out waiting for ${lock}`);
 
     let made = false;
     try {
       await fs.mkdir(lock);
       made = true;
+      busy = undefined;
     } catch (e) {
+      if (isBusy(e)) {
+        busy = e;
+        await backOff();
+        continue;
+      }
       if (codeOf(e) !== "EEXIST") throw e;
+      busy = undefined;
     }
     if (made) {
       // We made the directory. Claim it, then check nobody else wrote into it too: our directory
@@ -134,6 +153,11 @@ export async function withLock<T>(dir: string, name: string, fn: () => Promise<T
       } catch (e) {
         if (codeOf(e) === "ENOENT") continue; // the empty directory was removed under us: start over
         await fs.rmdir(lock).catch(ignore);
+        if (isBusy(e)) {
+          busy = e;
+          await backOff();
+          continue;
+        }
         throw e;
       }
       const names = await fs.readdir(lock).catch(() => [] as string[]);
@@ -144,7 +168,7 @@ export async function withLock<T>(dir: string, name: string, fn: () => Promise<T
       // Two claimants saw each other: both back off and retry.
       await fs.unlink(file).catch(ignore);
       await fs.rmdir(lock).catch(ignore);
-      await fs.sleep(25 + Math.floor(fs.random() * 50));
+      await backOff();
       continue;
     }
 
@@ -195,8 +219,8 @@ export async function withLock<T>(dir: string, name: string, fn: () => Promise<T
         const entry = path.join(lock, n);
         const age = await ageOf(entry);
         if (age !== undefined && age > STALE_MS) {
-          await fs.rmrf(entry).catch(ignore);
-          removed = true;
+          // Only a removal that worked counts: when it keeps failing the caller must sleep, not spin.
+          if (await fs.rmrf(entry).then(() => true, () => false)) removed = true;
         }
       }
       if (removed) {

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, rename, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
@@ -154,22 +154,45 @@ export function formatTime(sec: number): string {
  * asking for ten clips can't launch a hundred yt-dlp processes at once.
  */
 class Semaphore {
-  private queue: (() => void)[] = [];
+  private queue: { grant: () => void }[] = [];
   private active = 0;
   constructor(private readonly max: number) {}
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Runs `fn` when a slot is free. A caller whose `signal` aborts while it still waits is taken out of the
+   * queue and rejects with an AbortError without ever holding a slot; once `fn` runs the signal is its own business.
+   */
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw abortError();
     if (this.active < this.max) this.active++;
     // A releasing job hands its slot straight to us, so `active` never overshoots.
-    else await new Promise<void>((r) => this.queue.push(r));
+    else
+      await new Promise<void>((resolve, reject) => {
+        const waiter = {
+          grant: () => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          },
+        };
+        const onAbort = () => {
+          const i = this.queue.indexOf(waiter);
+          if (i < 0) return; // already handed a slot: it runs
+          this.queue.splice(i, 1);
+          reject(abortError());
+        };
+        this.queue.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
     try {
       return await fn();
     } finally {
       const next = this.queue.shift();
-      if (next) next();
+      if (next) next.grant();
       else this.active--;
     }
   }
 }
+
+const abortError = () => Object.assign(new Error("The operation was cancelled"), { name: "AbortError" });
 
 export const limiter = new Semaphore(
   numericEnv(
@@ -202,47 +225,92 @@ export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : res
 /** After the time limit a process gets SIGTERM; if it has not closed this long later it gets SIGKILL. */
 const KILL_GRACE_MS = 5000;
 
-export async function exec(cmd: string, args: string[], timeoutMs?: number, killGraceMs = KILL_GRACE_MS): Promise<string> {
+/**
+ * Stops a child. On Windows `taskkill /T /F` ends the child and everything it started (npm's `.cmd` shims run
+ * through a shell, and killing only the shell leaves the real program running). Everywhere else it is `p.kill(signal)`.
+ */
+export function killTree(p: ChildProcess, signal?: NodeJS.Signals): void {
+  if (process.platform === "win32" && p.pid !== undefined) {
+    try {
+      const k = spawn("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      // taskkill could not be started: end at least the child itself.
+      k.on("error", () => p.kill());
+      return;
+    } catch {
+      /* fall back to killing the child itself */
+    }
+  }
+  if (process.platform === "win32") p.kill();
+  else p.kill(signal);
+}
+
+/**
+ * Runs a program and returns its stdout. A `timeoutMs`, or an abort of `signal`, stops it: SIGTERM, then SIGKILL after
+ * `killGraceMs`, and the call rejects (`timedOut` or `aborted` is set on the error) once the child itself has exited.
+ * An already-aborted signal never spawns.
+ */
+export async function exec(
+  cmd: string,
+  args: string[],
+  timeoutMs?: number,
+  killGraceMs = KILL_GRACE_MS,
+  signal?: AbortSignal,
+): Promise<string> {
+  const cancelled = () => Object.assign(new Error(`${cmd} was cancelled`), { aborted: true });
+  if (signal?.aborted) throw cancelled();
   // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
   const bin = isToolName(cmd) ? await resolveTool(cmd) : cmd;
+  if (signal?.aborted) throw cancelled();
   return new Promise((resolve, reject) => {
     const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
-    let timedOut = false;
-    // Optional time limit: the process is killed and the call fails with `timedOut` set.
-    // A process that ignores SIGTERM is killed for good after a grace period, so it cannot hold its queue slot.
+    let exited = false;
+    /** Set once we stop the child on purpose (time limit or abort); the call then rejects with this. */
+    let stopping: Error | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    // After the child has exited, settle at once: `close` also waits for every process that inherited its pipes
+    // (yt-dlp starts ffmpeg), so one of those could keep the call, and its queue slot, open.
+    const settleStopped = () => {
+      cleanup();
+      p.stdout.destroy();
+      p.stderr.destroy();
+      reject(stopping);
+    };
+    // A process that ignores SIGTERM is killed for good after a grace period, so it cannot hold its queue slot.
+    const stop = (why: Error) => {
+      if (stopping) return;
+      stopping = why;
+      clearTimeout(timer);
+      if (exited) return settleStopped();
+      killTree(p);
+      killTimer = setTimeout(() => killTree(p, "SIGKILL"), killGraceMs);
+      killTimer.unref();
+    };
     const timer = timeoutMs
-      ? setTimeout(() => {
-          timedOut = true;
-          p.kill();
-          killTimer = setTimeout(() => p.kill("SIGKILL"), killGraceMs);
-          killTimer.unref();
-        }, timeoutMs)
+      ? setTimeout(() => stop(Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`), { timedOut: true })), timeoutMs)
       : undefined;
+    const onAbort = () => stop(cancelled());
+    signal?.addEventListener("abort", onAbort, { once: true });
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
     p.on("error", (e) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
+      cleanup();
       reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`));
     });
-    const timedOutError = () => Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs! / 1000)}s`), { timedOut: true });
-    // After the time limit, settle once the child itself has exited. `close` also waits for every process that
-    // inherited its pipes (yt-dlp starts ffmpeg), so one of those could keep the call, and its queue slot, open.
     p.on("exit", () => {
-      if (!timedOut) return;
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      p.stdout.destroy();
-      p.stderr.destroy();
-      reject(timedOutError());
+      exited = true;
+      if (stopping) settleStopped();
     });
     p.on("close", (code) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      if (timedOut) return reject(timedOutError());
+      exited = true;
+      cleanup();
+      if (stopping) return reject(stopping);
       if (code === 0) return resolve(out);
       // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
       reject(Object.assign(new Error(`${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`), { stderr: err }));
@@ -252,14 +320,26 @@ export async function exec(cmd: string, args: string[], timeoutMs?: number, kill
 
 const RETRIES = numericEnv("CLIPSFARM_RETRIES", 3, (n) => Number.isInteger(n) && n >= 0, "a non-negative integer");
 
-/** YouTube intermittently 403s individual stream requests; a fresh attempt usually succeeds. */
-export async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+/**
+ * YouTube intermittently 403s individual stream requests; a fresh attempt usually succeeds.
+ * Once `signal` has aborted there is no further attempt and no back-off wait: the last error is thrown.
+ */
+export async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
     } catch (e) {
-      if (attempt >= RETRIES) throw e;
-      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt + Math.random() * 500));
+      if (attempt >= RETRIES || signal?.aborted) throw e;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 1000 * 2 ** attempt + Math.random() * 500);
+        signal?.addEventListener("abort", done);
+      });
+      if (signal?.aborted) throw e;
     }
   }
 }
@@ -270,7 +350,7 @@ let jsRuntimeArgs: Promise<string[]> | undefined;
  * yt-dlp needs a JavaScript runtime to download from YouTube and only enables
  * Deno by default. Node is always present when clipsfarm runs, so offer it.
  */
-export function ytdlp(args: string[], timeoutMs?: number): Promise<string> {
+export function ytdlp(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<string> {
   // YouTube breaks old yt-dlp versions regularly. healYtdlp updates the managed copy and retries once.
   return healYtdlp(
     () => {
@@ -281,7 +361,7 @@ export function ytdlp(args: string[], timeoutMs?: number): Promise<string> {
       return jsRuntimeArgs.then(async (extra) => {
         // yt-dlp finds ffmpeg only on PATH: point it at clipsfarm's managed copy when that is the one in use.
         const ff = await ffmpegLocation(!args.includes("-J") && !args.includes("--flat-playlist"));
-        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs);
+        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs, undefined, signal);
       });
     },
     () => (jsRuntimeArgs = undefined), // a different yt-dlp may support different flags
@@ -704,15 +784,28 @@ export function parsePlaylist(text: string): HlsSegment[] {
 /** Longest a live playlist request may take, body included. */
 const PLAYLIST_TIMEOUT_MS = 30_000;
 
-export async function fetchPlaylist(url: string): Promise<HlsSegment[]> {
+export async function fetchPlaylist(url: string, signal?: AbortSignal): Promise<HlsSegment[]> {
+  // The 30 s limit and the caller's signal are combined by hand: AbortSignal.any is missing in Node 20.0 to 20.2.
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, PLAYLIST_TIMEOUT_MS);
+  const onAbort = () => ac.abort();
+  if (signal?.aborted) ac.abort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
   let text: string;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(PLAYLIST_TIMEOUT_MS) });
+    const res = await fetch(url, { signal: ac.signal });
     if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
     text = await res.text();
   } catch (e) {
-    if ((e as Error)?.name === "TimeoutError") throw new Error(`Live playlist request timed out after ${PLAYLIST_TIMEOUT_MS / 1000} s`);
+    if (timedOut && !signal?.aborted) throw new Error(`Live playlist request timed out after ${PLAYLIST_TIMEOUT_MS / 1000} s`);
     throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
   const segs = parsePlaylist(text);
   if (!segs.length) throw new Error("Live playlist is empty.");
@@ -758,17 +851,17 @@ function pickLiveFormats(info: RawInfo, maxHeight: number) {
   return { video, audio };
 }
 
-export async function downloadSegments(segs: HlsSegment[], file: string): Promise<void> {
+export async function downloadSegments(segs: HlsSegment[], file: string, signal?: AbortSignal): Promise<void> {
   const bufs: Buffer[] = new Array(segs.length);
   let next = 0;
   const worker = async () => {
     while (next < segs.length) {
       const i = next++;
       bufs[i] = await withRetry(async () => {
-        const r = await fetch(segs[i].url);
+        const r = await fetch(segs[i].url, { signal });
         if (!r.ok) throw new Error(`Segment ${segs[i].seq} failed: HTTP ${r.status}`);
         return Buffer.from(await r.arrayBuffer());
-      });
+      }, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(8, segs.length) }, worker));
