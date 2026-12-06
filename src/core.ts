@@ -175,7 +175,7 @@ class Semaphore {
         };
         const onAbort = () => {
           const i = this.queue.indexOf(waiter);
-          if (i < 0) return; // already handed a slot: it runs
+          if (i < 0) return; // already handed a slot: run() checks the signal when it resumes
           this.queue.splice(i, 1);
           reject(abortError());
         };
@@ -183,6 +183,8 @@ class Semaphore {
         signal?.addEventListener("abort", onAbort, { once: true });
       });
     try {
+      // A slot handed over in the same turn as the abort: the caller is cancelled, so fn never runs and the slot moves on.
+      if (signal?.aborted) throw abortError();
       return await fn();
     } finally {
       const next = this.queue.shift();
@@ -230,18 +232,52 @@ const KILL_GRACE_MS = 5000;
  * through a shell, and killing only the shell leaves the real program running). Everywhere else it is `p.kill(signal)`.
  */
 export function killTree(p: ChildProcess, signal?: NodeJS.Signals): void {
-  if (process.platform === "win32" && p.pid !== undefined) {
+  // A child that never started has no pid, and `kill()` on it can signal this very process: nothing to stop.
+  if (p.pid === undefined) return;
+  if (process.platform === "win32") {
     try {
       const k = spawn("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      // taskkill could not be started: end at least the child itself.
+      // taskkill could not be started, or ran and failed (a setup that denies the tree kill): end at least the child itself.
       k.on("error", () => p.kill());
+      k.on("exit", (code) => {
+        if (code !== 0) p.kill();
+      });
       return;
     } catch {
       /* fall back to killing the child itself */
     }
-  }
-  if (process.platform === "win32") p.kill();
-  else p.kill(signal);
+    p.kill();
+  } else p.kill(signal);
+}
+
+/**
+ * Settles as `work` does, except that when `signal` aborts (or already has) while `mayAbandon()` is true it rejects
+ * at once with `makeError()` and leaves `work` running (its later outcome is ignored). When `mayAbandon()` is false
+ * at the abort it keeps waiting for `work`. This is for waits that are shared with other callers and have no child
+ * process of this caller's own, so an abort cannot end them but must not keep the caller, or its queue slot, waiting.
+ */
+export function abandonOnAbort<T>(work: Promise<T>, signal: AbortSignal | undefined, mayAbandon: () => boolean, makeError: () => Error): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (!mayAbandon()) return;
+      signal.removeEventListener("abort", onAbort);
+      reject(makeError());
+    };
+    // Both outcomes are handled here, so work that fails after it was abandoned is not an unhandled rejection.
+    work.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort);
+  });
 }
 
 /**
@@ -259,7 +295,7 @@ export async function exec(
   const cancelled = () => Object.assign(new Error(`${cmd} was cancelled`), { aborted: true });
   if (signal?.aborted) throw cancelled();
   // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
-  const bin = isToolName(cmd) ? await resolveTool(cmd) : cmd;
+  const bin = isToolName(cmd) ? await abandonOnAbort(resolveTool(cmd), signal, () => true, cancelled) : cmd;
   if (signal?.aborted) throw cancelled();
   return new Promise((resolve, reject) => {
     const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -288,6 +324,7 @@ export async function exec(
       stopping = why;
       clearTimeout(timer);
       if (exited) return settleStopped();
+      if (p.pid === undefined) return; // the spawn failed: the pending `error` event settles the call, and there is nothing to kill
       killTree(p);
       killTimer = setTimeout(() => killTree(p, "SIGKILL"), killGraceMs);
       killTimer.unref();
@@ -352,7 +389,8 @@ let jsRuntimeArgs: Promise<string[]> | undefined;
  */
 export function ytdlp(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<string> {
   // YouTube breaks old yt-dlp versions regularly. healYtdlp updates the managed copy and retries once.
-  return healYtdlp(
+  let children = 0; // this call's yt-dlp processes that are running: exec kills them on abort, and the call waits for that
+  const healed = healYtdlp(
     () => {
       jsRuntimeArgs ??= exec("yt-dlp", ["--help"]).then(
         (help) => (help.includes("--js-runtimes") ? ["--js-runtimes", `node:${process.execPath}`] : []),
@@ -361,11 +399,19 @@ export function ytdlp(args: string[], timeoutMs?: number, signal?: AbortSignal):
       return jsRuntimeArgs.then(async (extra) => {
         // yt-dlp finds ffmpeg only on PATH: point it at clipsfarm's managed copy when that is the one in use.
         const ff = await ffmpegLocation(!args.includes("-J") && !args.includes("--flat-playlist"));
-        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs, undefined, signal);
+        children++;
+        try {
+          return await exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs, undefined, signal);
+        } finally {
+          children--;
+        }
       });
     },
     () => (jsRuntimeArgs = undefined), // a different yt-dlp may support different flags
   );
+  // The repair and the setup waits are shared and have no child of this call: an abort leaves them at once. The
+  // abandoned repair may retry the closure later, and exec then sees the aborted signal and never spawns.
+  return abandonOnAbort(healed, signal, () => children === 0, () => Object.assign(new Error("yt-dlp was cancelled"), { aborted: true }));
 }
 
 // ---------- video info + transcript ----------

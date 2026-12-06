@@ -328,10 +328,13 @@ test("clipsfarm batch with a null entry prints the null entry as a failure and s
 
 // ---------- round 5: cancellation end to end ----------
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { getEventListeners } from "node:events";
-import { killTree, withRetry, ytdlp } from "../src/core.js";
+import { abandonOnAbort, killTree, withRetry, ytdlp } from "../src/core.js";
 import { isYtdlpBreakage } from "../src/tools.js";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -508,3 +511,179 @@ test("killTree sends the given signal to the child (and SIGTERM by default) on p
     assert.equal(await exited, expected);
   }
 });
+
+// ---------- round 6 ----------
+
+const abortSignalListeners = (s: AbortSignal) => getEventListeners(s, "abort").length;
+
+test("abandonOnAbort: an abort while it may abandon rejects at once with the given error and leaves the work running", async () => {
+  const ac = new AbortController();
+  let finish!: (v: string) => void;
+  const work = new Promise<string>((r) => (finish = r));
+  const run = abandonOnAbort(work, ac.signal, () => true, () => Object.assign(new Error("cancelled"), { aborted: true }));
+  assert.equal(abortSignalListeners(ac.signal), 1);
+  ac.abort();
+  await assert.rejects(run, (e: Error & { aborted?: boolean }) => e.message === "cancelled" && e.aborted === true);
+  assert.equal(abortSignalListeners(ac.signal), 0, "the abort listener is removed");
+  finish("late"); // the abandoned work finishes later: nothing happens
+  await pause(5);
+});
+
+test("abandonOnAbort: an already-aborted signal rejects at once; so does one with no work in sight", async () => {
+  await assert.rejects(abandonOnAbort(new Promise<never>(() => {}), AbortSignal.abort(), () => true, () => new Error("cancelled")), /^Error: cancelled$/);
+});
+
+test("abandonOnAbort: when it may not abandon, an abort changes nothing and the call settles with the work", async () => {
+  const ac = new AbortController();
+  let may = false;
+  let finish!: (v: string) => void;
+  const work = new Promise<string>((r) => (finish = r));
+  const run = abandonOnAbort(work, ac.signal, () => may, () => new Error("cancelled"));
+  let settled = false;
+  run.then(() => (settled = true), () => (settled = true));
+  ac.abort();
+  await pause(10);
+  assert.equal(settled, false, "still waiting for the work");
+  finish("done");
+  assert.equal(await run, "done");
+  assert.equal(abortSignalListeners(ac.signal), 0);
+  // Rejection of the work is passed on too.
+  const ac2 = new AbortController();
+  await assert.rejects(abandonOnAbort(Promise.reject(new Error("boom")), ac2.signal, () => false, () => new Error("cancelled")), /boom/);
+  assert.equal(abortSignalListeners(ac2.signal), 0);
+  // An already-aborted signal with may=false waits for the work as well.
+  assert.equal(await abandonOnAbort(pause(5).then(() => "ok"), AbortSignal.abort(), () => false, () => new Error("cancelled")), "ok");
+});
+
+test("abandonOnAbort: without an abort it settles as the work does and leaves no listener; without a signal it returns the work itself", async () => {
+  const ac = new AbortController();
+  assert.equal(await abandonOnAbort(pause(5).then(() => 7), ac.signal, () => true, () => new Error("cancelled")), 7);
+  assert.equal(abortSignalListeners(ac.signal), 0);
+  const work = Promise.resolve(1);
+  assert.equal(abandonOnAbort(work, undefined, () => true, () => new Error("cancelled")), work);
+});
+
+test("abandonOnAbort: work that rejects after it was abandoned is not an unhandled rejection", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => void unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const ac = new AbortController();
+    let fail!: (e: Error) => void;
+    const work = new Promise<string>((_, reject) => (fail = reject));
+    const run = abandonOnAbort(work, ac.signal, () => true, () => new Error("cancelled"));
+    ac.abort();
+    await assert.rejects(run, /cancelled/);
+    fail(new Error("late failure"));
+    await pause(20);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("Semaphore: a waiter handed a slot in the same turn its signal aborts is cancelled: fn never runs and the slot moves on", async () => {
+  const max = limiterInternals.max;
+  const gates: (() => void)[] = [];
+  const holders = Array.from({ length: max }, () => limiter.run(() => new Promise<void>((r) => gates.push(r))));
+  const ac = new AbortController();
+  // The queue takes the abort listener off at the moment it hands the slot over; abort right then, before the waiter resumes.
+  const remove = ac.signal.removeEventListener.bind(ac.signal);
+  ac.signal.removeEventListener = ((...a: Parameters<typeof remove>) => {
+    remove(...a);
+    ac.abort();
+  }) as typeof remove;
+  let ran = false;
+  const waiter = limiter.run(async () => void (ran = true), ac.signal);
+  const rejected = assert.rejects(waiter, isAbortError);
+  assert.equal(limiterInternals.queue.length, 1);
+  gates.shift()!(); // a slot frees and is handed to the waiter, whose signal aborts in that same turn
+  await rejected;
+  assert.equal(ran, false, "fn never ran");
+  assert.equal(abortSignalListeners(ac.signal), 0);
+  gates.forEach((g) => g());
+  await Promise.all(holders);
+  assert.equal(limiterInternals.active, 0, "no slot leaked or lost");
+  assert.equal(limiterInternals.queue.length, 0);
+  const t0 = Date.now();
+  assert.equal(await limiter.run(async () => "ok"), "ok");
+  assert.ok(Date.now() - t0 < 200, "a later job gets a slot at once");
+});
+
+/** Runs `code` as a module in a child process (a bug that signals the process must not take the test runner with it). */
+const inChild = (code: string, env: NodeJS.ProcessEnv = {}) =>
+  spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+    timeout: 60_000,
+    detached: true, // its own process group: a signal sent to "the group" by a bug under test must not reach the test runner
+  });
+
+test("exec: a program that cannot be started, aborted in the same turn, is not signalled (and nor is clipsfarm itself); the call rejects with 'Failed to run'", { skip: process.platform === "win32" }, () => {
+  const r = inChild(`
+    const { exec } = await import("./src/core.ts");
+    const ac = new AbortController();
+    const run = exec("/clipsfarm/no/such/program", [], undefined, 50, ac.signal);
+    ac.abort();
+    try { await run; console.log("RESOLVED"); } catch (e) { console.log("REJECTED " + e.message + " | aborted=" + e.aborted); }
+    await new Promise((r) => setTimeout(r, 150));
+    console.log("ALIVE");
+  `);
+  assert.equal(r.signal, null, `the child process was killed by ${r.signal}`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /REJECTED Failed to run \/clipsfarm\/no\/such\/program/);
+  assert.match(r.stdout, /ALIVE/);
+});
+
+test("killTree: a child that never started (no pid) is left alone", () => {
+  let killed = 0;
+  const fake = { pid: undefined, kill: () => void killed++ } as unknown as ChildProcess;
+  killTree(fake);
+  killTree(fake, "SIGKILL");
+  assert.equal(killed, 0);
+});
+
+test(
+  "ytdlp: an abort while the self-repair is stalled on its own version check rejects at once instead of waiting for it",
+  { skip: process.platform === "win32" },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "clipsfarm-fake-ytdlp-"));
+    try {
+      // A fake yt-dlp: --help works, any real call fails with HTTP 403 (YouTube breakage, so the repair starts), and
+      // --version, which the repair asks for, hangs for 2.5 s (then exits, so nothing is left behind).
+      const fake = join(dir, "yt-dlp");
+      writeFileSync(
+        fake,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+if (a.includes("--help")) { console.log("usage"); process.exit(0); }
+if (a.includes("--version")) { fs.writeFileSync(${JSON.stringify(join(dir, "version-started"))}, "1"); setTimeout(() => process.exit(0), 2500); }
+else { console.error("ERROR: unable to download: HTTP Error 403: Forbidden"); process.exit(1); }
+`,
+      );
+      chmodSync(fake, 0o755);
+      const r = inChild(
+        `
+        import { existsSync } from "node:fs";
+        const { ytdlp } = await import("./src/core.ts");
+        const ac = new AbortController();
+        const run = ytdlp(["-J", "https://example.invalid/"], undefined, ac.signal);
+        for (let i = 0; i < 400 && !existsSync(${JSON.stringify(join(dir, "version-started"))}); i++) await new Promise((r) => setTimeout(r, 10));
+        const t0 = Date.now();
+        ac.abort();
+        try { await run; console.log("RESOLVED"); } catch (e) { console.log("REJECTED " + e.message + " | aborted=" + e.aborted + " | after=" + (Date.now() - t0)); }
+        process.exit(0);
+      `,
+        { CLIPSFARM_YTDLP: fake, CLIPSFARM_HOME: dir, CLIPSFARM_NO_AUTO_INSTALL: "1" },
+      );
+      assert.equal(r.status, 0, r.stderr);
+      const m = /REJECTED yt-dlp was cancelled \| aborted=true \| after=(\d+)/.exec(r.stdout);
+      assert.ok(m, `${r.stdout} ${r.stderr}`);
+      assert.ok(Number(m[1]) < 1000, `it took ${m[1]} ms to give up; the version check alone takes 2500 ms`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
