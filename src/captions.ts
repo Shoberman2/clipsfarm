@@ -29,36 +29,70 @@ type FixedWord = Word & { locked?: boolean };
 // ---------- a. sound tags ----------
 
 /**
+ * Splits one token at its bracket tags. Returns the speech outside the tags
+ * (several pieces when a tag sits in the middle: "Hello(laughs)there") and the
+ * bracket depth after the token. A closer with nothing open is ordinary text.
+ */
+function outsideTag(text: string, depth: number): { parts: string[]; depth: number } {
+  const parts: string[] = [];
+  let cur = "";
+  for (const ch of text) {
+    if (ch === "[" || ch === "(") {
+      if (depth === 0) {
+        parts.push(cur);
+        cur = "";
+      }
+      depth++;
+    } else if ((ch === "]" || ch === ")") && depth > 0) depth--;
+    else if (depth === 0) cur += ch;
+  }
+  parts.push(cur);
+  return { parts, depth };
+}
+
+/** The speech left in a token once its tags are cut out: ♪ and a leading ">>" go too. Empty when nothing is left. */
+function speechOf(parts: string[]): string {
+  return parts
+    .map((p) => p.replace(/[♪♫]/g, "").replace(/^>{2,}/, "").trim())
+    .filter((p) => p && !/^>+$/.test(p))
+    .join(" ");
+}
+
+/**
  * Removes non-speech markers, which can span several word tokens:
  * "[BLANK_AUDIO]", "[snorts]", "[ __ ]", "(upbeat" + "music)", "♪♪", ">>".
+ * Speech glued to a tag in the same token stays ("[Music]Welcome" -> "Welcome",
+ * "so[laughs" + "loudly]yes" -> "so" + "yes"); each kept token keeps its own times.
  * An opener that never closes within a few tokens is treated as ordinary text
  * rather than swallowing the rest of the clip.
  */
 export function dropNonSpeech(words: Word[]): Word[] {
   const MAX_TAG_TOKENS = 12;
   const out: Word[] = [];
+  const emit = (w: Word, parts: string[]) => {
+    const text = speechOf(parts);
+    if (text) out.push(text === w.text ? w : { ...w, text });
+  };
   let depth = 0;
-  let held: Word[] = [];
+  let held: { w: Word; parts: string[] }[] = [];
   for (const w of words) {
-    const opens = (w.text.match(/[[(]/g) ?? []).length;
-    const closes = (w.text.match(/[\])]/g) ?? []).length;
-    const inside = depth > 0 || opens > 0;
-    depth = Math.max(0, depth + opens - closes);
-    if (inside) {
-      held.push(w);
-      if (depth === 0) held = []; // the tag closed: drop everything it covered
-      else if (held.length > MAX_TAG_TOKENS) {
-        // Never closed: it was probably a stray bracket in real speech.
-        out.push(...held.map((h) => ({ ...h, text: h.text.replace(/[[\]()]/g, "") })).filter((h) => h.text));
-        held = [];
-        depth = 0;
-      }
+    const r = outsideTag(w.text, depth);
+    depth = r.depth;
+    if (depth === 0 && !held.length) {
+      emit(w, r.parts); // ordinary token, or a tag that opened and closed inside it
       continue;
     }
-    // ♪ markers and speaker-change ">>", alone or glued to a word (">>Hello" -> "Hello").
-    const text = w.text.replace(/[♪♫]/g, "").replace(/^>{2,}/, "").trim();
-    if (!text || /^>+$/.test(text)) continue;
-    out.push(text === w.text ? w : { ...w, text });
+    held.push({ w, parts: r.parts });
+    if (depth === 0) {
+      // The tag closed: drop what it covered, keep the speech around it.
+      for (const h of held) emit(h.w, h.parts);
+      held = [];
+    } else if (held.length > MAX_TAG_TOKENS) {
+      // Never closed: it was probably a stray bracket in real speech.
+      out.push(...held.map((h) => ({ ...h.w, text: h.w.text.replace(/[[\]()]/g, "") })).filter((h) => h.text));
+      held = [];
+      depth = 0;
+    }
   }
   // A tag left open at the end of the clip is dropped, like a closed one.
   return out;

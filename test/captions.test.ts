@@ -27,6 +27,19 @@ test("dropNonSpeech strips YouTube-style sound tags, including ones spanning tok
   assert.equal(viralDrop, dropNonSpeech, "viral.ts re-exports it");
 });
 
+test("dropNonSpeech keeps speech glued to a tag in the same token", () => {
+  const w = (text: string, i: number): Word => ({ start: i, end: i + 0.5, text });
+  const out = dropNonSpeech([w("[Music]Welcome", 0), w("back", 1)]);
+  assert.deepEqual(out, [w("Welcome", 0), w("back", 1)]);
+  assert.equal(texts(dropNonSpeech(words("Thanks[applause] everyone"))), "Thanks everyone");
+  assert.equal(texts(dropNonSpeech(words("Hello(laughs)there friend"))), "Hello there friend");
+  // A tag spanning tokens keeps the speech outside it; each token keeps its own times.
+  const span = dropNonSpeech([w("so[laughs", 0), w("loudly]yes", 1), w("ok", 2)]);
+  assert.deepEqual(span, [w("so", 0), w("yes", 1), w("ok", 2)]);
+  // A token that is only a tag is still dropped, and a lone closer stays ordinary text.
+  assert.equal(texts(dropNonSpeech(words("[Music] go 1) first"))), "go 1) first");
+});
+
 test("dropNonSpeech keeps real words when a bracket never closes", () => {
   const long = "( " + "word ".repeat(30);
   const out = dropNonSpeech(words(long.trim()));
