@@ -2,7 +2,7 @@
   {
     "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg",
     "start": "2:50",
-    "end": "3:20",
+    "end": "3:10.4",
     "style": "viral",
     "label": "mars-landing",
     "title": "The last 20 meters of a Mars landing",
@@ -39,13 +39,30 @@
       {
         "from": "stand",
         "to": "signs"
+      },
+      {
+        "from": "skype and maneuver",
+        "to": "Sky crane maneuver"
+      },
+      {
+        "from": "tato confirmed",
+        "to": "Touchdown confirmed"
       }
     ]
   },
   {
     "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
-    "start": "1:00",
-    "end": "1:17.6",
+    "start": "0:47.45",
+    "end": "0:52.8",
+    "style": "viral",
+    "label": "looking-back",
+    "title": "\"Looking back at all of us\"",
+    "description": "Earth, seen from the Orion spacecraft on its way to the Moon."
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+    "start": "1:05.8",
+    "end": "1:10.85",
     "style": "viral",
     "label": "moon-up-close",
     "title": "Four astronauts try to describe the Moon",
@@ -53,7 +70,7 @@
   },
   {
     "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
-    "start": "1:18",
+    "start": "1:23.5",
     "end": "1:30",
     "style": "viral",
     "label": "last-message",
@@ -63,72 +80,74 @@
   },
   {
     "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
-    "start": "0:16",
-    "end": "0:37",
+    "start": "1:31.4",
+    "end": "1:43.6",
     "style": "viral",
-    "label": "for-all-humanity",
-    "title": "\"We are going for all humanity\"",
-    "description": "Launch day for Artemis II, the first crew bound for the Moon since 1972.",
+    "label": "moon-in-3d",
+    "accent": "#7CC4FF",
+    "title": "The Moon in three dimensions",
+    "description": "An Artemis II astronaut describes the lunar surface as it passes the window.",
     "corrections": [
       {
-        "from": "reed",
-        "to": "Reid"
+        "from": "I just think Tycho",
+        "to": "It just seems like"
       },
       {
-        "from": "read",
-        "to": "Reid"
+        "from": "mare imbrium",
+        "to": "Reiner Gamma"
       },
       {
-        "from": "we victor",
-        "to": "Reid, Victor"
+        "from": "I just think Tyco",
+        "to": "It just seems like"
       },
       {
-        "from": "kristina",
-        "to": "Christina"
+        "from": "right near gama",
+        "to": "Reiner Gamma"
       },
       {
-        "from": "our family",
-        "to": "our families"
-      },
-      {
-        "from": "engines lift",
-        "to": "Engines lit"
-      },
-      {
-        "from": "artemis 2",
-        "to": "Artemis II"
+        "from": "the trading",
+        "to": "the training"
       }
     ]
   },
   {
-    "url": "https://www.youtube.com/watch?v=-ShkRfK9ISw",
-    "start": "0:43",
-    "end": "0:52.8",
+    "url": "https://www.youtube.com/watch?v=WZyRbnpGyzQ",
+    "start": "9:13.2",
+    "end": "9:21.6",
     "style": "viral",
-    "label": "closer-to-the-moon",
-    "accent": "#7CC4FF",
-    "title": "Mission control has news for the crew",
-    "description": "A call from Houston to the Artemis II crew, somewhere between Earth and the Moon."
-  },
-  {
-    "url": "https://youtu.be/75-H-i9ctkE",
-    "start": 6,
-    "end": 14.4,
-    "style": "viral",
-    "label": "july-4th-stack",
+    "label": "moon-speech",
     "layout": "stack",
-    "title": "Astronauts celebrate July 4th from 250 miles up",
-    "description": "Three NASA astronauts send a July 4th message from the International Space Station."
+    "title": "\"We choose to go to the Moon\"",
+    "description": "President Kennedy at Rice University, 12 September 1962.",
+    "focus": {
+      "x": 0.52,
+      "y": 0.36
+    },
+    "corrections": [
+      {
+        "from": "and this decay",
+        "to": "in this decade"
+      }
+    ]
   },
   {
-    "url": "https://www.youtube.com/watch?v=yuT7iQC-yro",
-    "start": "0:30.9",
-    "end": "0:59.9",
+    "url": "https://www.youtube.com/watch?v=xqIH1jFTrCc",
+    "start": "0:04.1",
+    "end": "0:09.9",
     "style": "viral",
-    "label": "spaceship-earth",
-    "captions": false,
-    "title": "An astronaut's message from far beyond Earth",
-    "description": "Artemis II pilot Victor Glover, speaking from the Orion spacecraft far from Earth."
+    "label": "next-great-voyage",
+    "title": "Four people leave for the Moon",
+    "description": "Liftoff of Artemis II, the first crew bound for the Moon since 1972.",
+    "corrections": [
+      {
+        "from": "artemis 2",
+        "to": "Artemis II"
+      },
+      {
+        "from": "humanities",
+        "to": "Humanity's"
+      }
+    ]
   },
   {
     "url": "https://www.youtube.com/watch?v=z-j1uxBmis0",
