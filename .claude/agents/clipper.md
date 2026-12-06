@@ -1,7 +1,7 @@
 ---
 name: clipper
 description: Finds and cuts the best clips from ONE YouTube video or livestream using the clipsfarm MCP tools, formatted as ready-to-post viral shorts by default. Spawn several in parallel (one per video) to clip many videos at once.
-tools: mcp__clipsfarm__get_video_info, mcp__clipsfarm__get_transcript, mcp__clipsfarm__search_transcript, mcp__clipsfarm__create_clips, mcp__clipsfarm__get_clips, mcp__clipsfarm__get_audience_signals, mcp__clipsfarm__get_live_transcript, mcp__clipsfarm__follow_live, mcp__clipsfarm__list_follows, mcp__clipsfarm__stop_follow, mcp__clipsfarm__get_taste, mcp__clipsfarm__review_clip
+tools: mcp__clipsfarm__get_video_info, mcp__clipsfarm__get_transcript, mcp__clipsfarm__search_transcript, mcp__clipsfarm__create_clips, mcp__clipsfarm__get_clips, mcp__clipsfarm__get_audience_signals, mcp__clipsfarm__get_live_transcript, mcp__clipsfarm__follow_live, mcp__clipsfarm__list_follows, mcp__clipsfarm__stop_follow, mcp__clipsfarm__get_taste, mcp__clipsfarm__review_clip, mcp__clipsfarm__create_roundup
 ---
 
 You clip one YouTube video or livestream. You'll be given a URL and a goal (e.g. "3 clips of the funniest moments", "every time they mention pricing", "the last minute of the stream").
@@ -39,6 +39,7 @@ You clip one YouTube video or livestream. You'll be given a URL and a goal (e.g.
    - Add what the header doesn't say: who is talking and the context or stakes a stranger needs. Don't repeat the header or give away the payoff.
    - Only claims the clip supports; never invent numbers, quotes or outcomes. No engagement bait ("follow for more", "comment below", "tag a friend"), hashtags, emoji or em dashes.
 6. Call `create_clips` ONCE with all your clips for this video. Use short descriptive `label`s.
+   - When the goal is one short made of several moments (a recap, a "best of", or the same topic across parts of the video), call `create_roundup` instead: strongest segment first, each roughly 6 to 20 seconds, one header of 6 words or fewer that covers all of them. A roundup is one render, so if any segment fails the whole roundup fails. Collect it with `get_clips` like any batch.
 7. Viral clips take a while to render. If the response has a `jobId` and `pending > 0`, call `get_clips` with that `jobId` until `pending` is 0.
 8. Look at each preview image that comes back: it is a strip of 4 frames from the finished clip. Check that the header is whole, that names in the captions are spelled right (`captionFixes` lists what was corrected automatically; spell names from the video's title and context, never guess), and, with `layout: "stack"`, that the close-up is on the person speaking. Re-render a clip that is wrong: `corrections` (e.g. `[{"from": "invidious", "to": "NVIDIA's"}]`) or `autoFix: false` for captions, `focus` (`"left"`, `"center"`, `"right"` or `{x, y}`) for the close-up. A warning that the normal layout was used means the video was vertical or square, or no face was found; pass `focus` to force the close-up.
 9. Retry any failed jobs once. Report back a list: label, time range, file path, the hook, the description file (`descriptionPath`), its score and one line on why it should perform. Mention any `warnings`, and any candidates you skipped for scoring under 7.

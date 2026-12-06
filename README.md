@@ -247,6 +247,37 @@ That is a past NASA launch broadcast. The first line says the chat ran at ten ti
 
 These are leads, not verdicts: read the transcript at that spot before cutting. Agents get the same lines from the `get_audience_signals` tool. In watches, `--picker audience` clips the strongest signals directly with no AI.
 
+## Roundups: one short from several videos
+
+A roundup joins moments from several videos (or several moments from one) into a single 9:16 short: "what eight channels said about the Fed today" in 60 seconds. One header stays on screen the whole time, each part carries a small label in the corner of the video saying where it comes from, captions run throughout, and a credits file lists every source.
+
+Write a job file. The repo has a working one made from NASA footage, [`examples/roundup.json`](examples/roundup.json):
+
+```json
+{
+  "title": "Three moments mission control held its breath",
+  "description": "Liftoff and touchdown, seen from mission control.",
+  "segments": [
+    { "url": "https://www.youtube.com/watch?v=mYTvg2abusc", "start": "0:53", "end": "1:06", "source": "Artemis I, 2022" },
+    { "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y", "start": "0:25", "end": "0:37", "source": "Artemis II, 2026" },
+    { "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg", "start": "3:02", "end": "3:18", "source": "Mars 2020" }
+  ]
+}
+```
+
+```bash
+clipsfarm roundup examples/roundup.json --out clips
+```
+
+- 2 to 12 parts, at most 180 seconds in all, played in the order given.
+- Every part is cut and captioned like a normal viral clip (the same caption cleaning, name fixes and `corrections`), with the roundup's `title` as the header.
+- The label is the channel name unless a part sets `source`.
+- `layout: "stack"` applies to every part.
+- With a `description`, `<name>_roundup.txt` holds it followed by one credit line per part, in play order, built from the videos' own metadata.
+- If any part fails, the whole roundup fails and the error names the part. A roundup with a hole in it is not what you asked for.
+
+Agents use `create_roundup` with the same fields, and collect the result with `get_clips` like any other batch.
+
 ## It learns what you keep
 
 Every clipping tool hands out one generic "virality score". clipsfarm remembers which clips you keep, which you kill and why, and how the ones you posted did, and feeds that back to whoever picks the next clips: the AI picker in your watches, or your own agent.
@@ -290,6 +321,7 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 | `follow_live`, `list_follows`, `stop_follow` | Clip a live stream by itself when a phrase is said (or when the AI picker spots a moment); clips land in the inbox |
 | `get_audience_signals` | Where viewers pointed: timestamped comments, live-chat bursts and most-replayed parts, each with its evidence |
 | `create_clips` | Cuts many clips in parallel across any number of videos, live or not. Options: `style`, `title`, `captions`, `accent`, `background`, `layout`, `focus`, `corrections`, `autoFix`, `description`, `label`, `vertical`, `maxHeight`, `precise`. Returns a preview strip of each clip as an image |
+| `create_roundup` | One 9:16 short stitched from moments in several videos, with one header, a source label on each part and a credits file |
 | `get_clips` | Collects results from a batch still rendering. `create_clips` returns after ~40s with a `jobId` so MCP clients' ~60s timeouts never kill long batches |
 | `get_taste`, `review_clip`, `sync_views` | What the user keeps, kills and posts: read it before picking, record a keep or kill with the user's reason, refresh view counts |
 | `create_watch`, `list_watches`, `delete_watch`, `run_watch` | Manage scheduled YouTube topic searches and optional automatic clipping |
@@ -305,6 +337,7 @@ clipsfarm clip <url> 13:53 14:28 --viral --layout stack           # full frame o
 clipsfarm clip <url> 13:53 14:28 --viral --fix "jenson=Jensen"    # fix a name in the captions
 clipsfarm clip <url> 1:23 1:58 --label raw-cut                    # plain clip
 clipsfarm batch jobs.json --out clips                             # many jobs at once, writes clips/manifest.json
+clipsfarm roundup examples/roundup.json --out clips               # one short stitched from several videos
 clipsfarm search <url> stay hungry
 clipsfarm transcript <url>
 clipsfarm signals <url>                                           # what viewers flagged, with the evidence
