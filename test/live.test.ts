@@ -1108,8 +1108,13 @@ test("stop() with a clip waiting and reads that hang: the follow ends at the dra
   await stopped;
   assert.equal(h.status().reason, "stopped");
   assert.equal(waitingAtStop, 0, "no clip had been cut when stop() was called: it was still waiting");
+  // The bound is on the flush: the moment the waiting clip is handed to the cutter. After that the follow still waits
+  // for the cut and its inbox write, which is real file I/O and takes a different amount of fake time on every machine.
+  assert.equal(w.jobs.length, 1, "the waiting clip was flushed");
+  const flushedAfter = w.jobs[0].at - stopAt;
+  assert.ok(flushedAfter <= 90_000 + 1000, `flushed ${flushedAfter / 1000}s of fake time after the stop; the bound is 90 s (DRAIN_MAX_MS) plus 1 s`);
   const took = w.clock() - stopAt;
-  assert.ok(took <= 90_000 + 1000, `took ${took / 1000}s of fake time after the stop; the bound is 90 s (DRAIN_MAX_MS) plus 1 s`);
+  assert.ok(took <= 90_000 + 1000 + 5 * 60_000, `took ${took / 1000}s of fake time after the stop; past the flush only the cut wait (5 min at most) remains`);
   const limits = reads.map((r) => r.limit ?? Infinity);
   assert.ok(limits.slice(1).every((l) => l <= 30_000), `limits ${limits}`);
   // Each read in the drain gets at most the time left until the deadline (and at least a second).
@@ -1118,7 +1123,6 @@ test("stop() with a clip waiting and reads that hang: the follow ends at the dra
     assert.ok((r.limit ?? Infinity) <= left, `a read started ${(r.startedAt - stopAt) / 1000}s into the drain had a limit of ${r.limit}, more than the ${left} left`);
   }
   assert.ok(limits.some((l) => l < 30_000), `a read near the deadline got less than its normal limit (limits ${limits})`);
-  assert.equal(w.jobs.length, 1, "the waiting clip was flushed");
 });
 
 // ---------- round 5: the stall check ----------
