@@ -444,7 +444,7 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
         if (opts.focus) plan = focusPlan(opts.focus, duration, width, height, panelAspect);
         else {
           try {
-            const found = await analyzeClip(src, trim, width, height);
+            const found = await analyzeClip(src, trim, width, height, duration);
             plan = planCrop({ dets: found.dets, cuts: found.cuts, duration, srcW: width, srcH: height, panelAspect });
             if (!plan) warnings.push('layout "stack": no face found in this clip, so the normal layout was used. Pass focus ("left", "center", "right" or {x, y}) to aim the close-up by hand.');
           } catch (e) {

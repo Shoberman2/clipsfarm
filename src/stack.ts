@@ -7,7 +7,10 @@
  * The close-up never replaces the full frame, so nothing on screen is hidden:
  * `layout: "stack"` only fills the empty space of a widescreen clip.
  */
-import { decodeGrayFrames, detectFaces, DETECT_FPS, loadFaceCascade, type GrayImage } from "./face.js";
+import {
+  decodeGrayFrames, decodeSelectedFrames, detectFaces, detectSmallFaces, DETECT_FPS, loadFaceCascade, SMALL_DETECT_WIDTH,
+  type FrameRange, type GrayImage,
+} from "./face.js";
 
 export type Focus = "left" | "center" | "right" | { x: number; y: number };
 
@@ -19,6 +22,8 @@ export interface FaceDet {
   size: number;
   score: number;
   motion?: number;
+  /** Found by the second, small-face pass (no mouth motion is measured for these). */
+  small?: boolean;
 }
 
 export interface CropInterval {
@@ -59,6 +64,14 @@ export const MIN_MOTION = 0.25; // gray levels; below this a mouth is treated as
 export const HOLD = 2; // seconds a speaker choice is kept
 export const MAX_INTERVALS = 60;
 const MIN_CUT_GAP = 0.5;
+export const MIN_SMALL_FRAMES = 3; // sightings a track of small faces needs
+export const CENTRE_AFTER = 1; // a shot with no face this long (seconds) centres the close-up; shorter ones keep the last position
+/** The second pass looks at no more than this many frames per second of clip (it is the slow part). */
+export const SMALL_PASS_FPS = 1.25;
+/** ... but never fewer than this many frames, so a short clip still gets a fair look. */
+const MIN_SMALL_BUDGET = 12;
+/** In the second pass every STRIDE-th sampled frame is looked at (2.5 fps). */
+const SMALL_STRIDE = 2;
 
 const even = (n: number) => Math.round(n / 2) * 2;
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
@@ -123,7 +136,8 @@ export function buildTracks(dets: FaceDet[], shotFrames: number): Track[] {
   }
   const minFrames = clamp(Math.round(shotFrames * 0.2), 1, 3);
   return tracks
-    .filter((tr) => tr.length >= minFrames)
+    // Small faces are noisier: a track of them needs 3 sightings, however short the shot.
+    .filter((tr) => tr.length >= (tr[0].small ? Math.max(minFrames, MIN_SMALL_FRAMES) : minFrames))
     .map((tr) => ({ dets: tr, weight: tr.length * median(tr.map((d) => d.size)) ** 2 }))
     .sort((a, b) => b.weight - a.weight);
 }
@@ -229,7 +243,7 @@ export function planCrop(input: PlanInput): CropPlan | undefined {
   for (let i = 0; i < bounds.length - 1; i++) {
     const [from, to] = [bounds[i], bounds[i + 1]];
     const last = i === bounds.length - 2;
-    const inShot = input.dets.filter((d) => d.t >= from && (last ? d.t <= to : d.t < to));
+    const inShot = detsInShot(input.dets, from, to, last);
     const tracks = buildTracks(inShot, Math.max(1, Math.round((to - from) / dt)));
     const segs = speakerSegments(tracks, from, to, dt);
     if (!segs.length) raws.push({ from, to });
@@ -242,9 +256,13 @@ export function planCrop(input: PlanInput): CropPlan | undefined {
   if (!faceSizes.length) return undefined;
 
   const { w, h } = cropSize(median(faceSizes), srcW, srcH, panelAspect);
-  let prev = cropOrigin(srcW / 2, srcH / 2, w, h, srcW, srcH, 0.5);
+  const centre = cropOrigin(srcW / 2, srcH / 2, w, h, srcW, srcH, 0.5);
+  let prev = centre;
   const intervals: CropInterval[] = raws.map((r) => {
     if (r.cx !== undefined && r.cy !== undefined) prev = cropOrigin(r.cx, r.cy, w, h, srcW, srcH);
+    // No face: after a camera cut the last position points at nothing in particular, so a real shot
+    // looks at the middle of the frame; a flash cut keeps the last position (no double jump).
+    else if (r.to - r.from >= CENTRE_AFTER) prev = centre;
     return { from: r.from, to: r.to, x: prev.x, y: prev.y };
   });
   return { w, h, intervals: simplifyIntervals(intervals) };
@@ -326,10 +344,37 @@ export function boxMotion(a: GrayImage, b: GrayImage, x0: number, y0: number, x1
   return Number.isFinite(best) ? best : 0;
 }
 
+/** Detections that fall in the shot [from, to) (the last shot includes its end). */
+function detsInShot(dets: FaceDet[], from: number, to: number, last: boolean): FaceDet[] {
+  return dets.filter((d) => d.t >= from && (last ? d.t <= to : d.t < to));
+}
+
+/** The frame ranges (at 5 fps, thinned to every 2nd frame and to the per-second budget) of the shots where no face track exists yet. */
+export function facelessRanges(dets: FaceDet[], cuts: number[], duration: number, dt = 1 / DETECT_FPS): FrameRange[] {
+  const bounds = shotBounds(cuts, duration);
+  const ranges: FrameRange[] = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const [from, to] = [bounds[i], bounds[i + 1]];
+    const last = i === bounds.length - 2;
+    if (buildTracks(detsInShot(dets, from, to, last), Math.max(1, Math.round((to - from) / dt))).length) continue;
+    const first = Math.max(0, Math.ceil(from / dt - 1e-6));
+    const end = last ? Math.floor(to / dt + 1e-6) + 1 : Math.ceil(to / dt - 1e-6);
+    // Stay on even frame numbers so every shot is sampled on the same grid.
+    ranges.push({ from: first + (first % SMALL_STRIDE), to: end, stride: SMALL_STRIDE });
+  }
+  // Over budget: thin every range by the same factor.
+  const count = ranges.reduce((n, r) => n + Math.max(0, Math.ceil((r.to - r.from) / r.stride)), 0);
+  const budget = Math.max(MIN_SMALL_BUDGET, Math.ceil(duration * SMALL_PASS_FPS));
+  const factor = count > budget ? Math.ceil(count / budget) : 1;
+  return ranges.map((r) => ({ ...r, stride: r.stride * factor })).filter((r) => r.to > r.from);
+}
+
 export interface ClipAnalysis {
   dets: FaceDet[];
   cuts: number[];
   frames: number;
+  /** Frames the small-face pass looked at, and how many faces it found. */
+  smallFrames?: number;
 }
 
 /**
@@ -337,7 +382,7 @@ export interface ClipAnalysis {
  * measures mouth-area motion for each. Coordinates are scaled to source pixels.
  * Slow (ffmpeg and the detector): the caller runs it inside the shared limiter.
  */
-export async function analyzeClip(src: string, trim: number, srcW: number, srcH: number): Promise<ClipAnalysis> {
+export async function analyzeClip(src: string, trim: number, srcW: number, srcH: number, duration?: number): Promise<ClipAnalysis> {
   const cascade = loadFaceCascade();
   const dets: FaceDet[] = [];
   let prev: GrayImage | undefined;
@@ -355,5 +400,16 @@ export async function analyzeClip(src: string, trim: number, srcW: number, srcH:
   });
   // A sample right after a hard cut compares two different shots: its motion means nothing.
   for (const d of dets) if (d.motion !== undefined && cuts.some((c) => c > d.t - 1 / DETECT_FPS && c <= d.t)) d.motion = undefined;
-  return { dets, cuts, frames };
+
+  // Second pass, only for shots without a face: a wide shot of two people has faces the first pass cannot see.
+  const ranges = facelessRanges(dets, cuts, duration ?? frames / DETECT_FPS);
+  let smallFrames = 0;
+  if (ranges.length) {
+    const k = srcW / SMALL_DETECT_WIDTH;
+    await decodeSelectedFrames(src, trim, srcW, srcH, ranges, SMALL_DETECT_WIDTH, (img, n) => {
+      smallFrames++;
+      for (const f of detectSmallFaces(img, cascade)) dets.push({ t: n / DETECT_FPS, x: f.x * k, y: f.y * k, size: f.size * k, score: f.score, small: true });
+    });
+  }
+  return { dets, cuts, frames, smallFrames };
 }

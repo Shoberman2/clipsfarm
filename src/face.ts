@@ -157,6 +157,22 @@ export function detectFaces(img: GrayImage, classify: Classifier, params: Partia
     .map((d) => ({ x: d[1], y: d[0], size: d[2], score: d[3] }));
 }
 
+/**
+ * Second pass for faces too small for the normal detector (under 6% of the frame
+ * width at 640 wide, e.g. two people at a table in a wide shot): a 960 wide
+ * frame, faces from 34 px (3.5% of the width) up to 9%, a finer window step
+ * (small faces need it: at the normal 0.1 a 5% face is missed in most frames)
+ * and a lower score. Slow (about 0.13 s per frame on a 2023 laptop), so
+ * `analyzeClip` runs it only on shots where the normal pass found no face.
+ */
+export const SMALL_DETECT_WIDTH = 960;
+export const SMALL_DETECT: Partial<DetectParams> = { minSize: 34, maxSize: Math.round(SMALL_DETECT_WIDTH * 0.09), shiftFactor: 0.07, minScore: 4 };
+
+/** Finds faces between 3.5% and 9% of the frame width in a 960 wide grayscale image, strongest first. */
+export function detectSmallFaces(img: GrayImage, classify: Classifier): FaceBox[] {
+  return detectFaces(img, classify, SMALL_DETECT);
+}
+
 let cascade: Classifier | undefined;
 
 /** The face cascade shipped with the package (`assets/pico/facefinder`), loaded once. */
@@ -175,8 +191,8 @@ export const DETECT_FPS = 5;
 export const CUT_SCORE = 0.35;
 
 /** Height of the detection frames for a source of this shape (even, like ffmpeg's `scale=w:-2`). */
-export function detectHeight(srcW: number, srcH: number): number {
-  return Math.max(2, Math.round((DETECT_WIDTH * srcH) / srcW / 2) * 2);
+export function detectHeight(srcW: number, srcH: number, width = DETECT_WIDTH): number {
+  return Math.max(2, Math.round((width * srcH) / srcW / 2) * 2);
 }
 
 /** ffmpeg arguments: gray frames to stdout, scene-cut times (showinfo) to stderr, both from one decode. */
@@ -204,18 +220,15 @@ export function parseCutTimes(stderr: string): number[] {
  * so a long clip is never held in memory. Binary-safe (unlike `exec`, which
  * decodes stdout as text); no shell. Returns ffmpeg's stderr.
  */
-export async function decodeGrayFrames(
-  src: string,
-  trim: number,
-  srcW: number,
-  srcH: number,
+async function streamGrayFrames(
+  args: string[],
+  width: number,
+  height: number,
   onFrame: (frame: GrayImage, index: number) => void,
-): Promise<{ cuts: number[]; width: number; height: number }> {
-  const width = DETECT_WIDTH;
-  const height = detectHeight(srcW, srcH);
+): Promise<string> {
   const frameBytes = width * height;
   // The same ffmpeg the rest of clipsfarm runs: the system copy, or its own when none is installed.
-  const p = spawn(await resolveTool("ffmpeg"), decodeArgs(src, trim, srcW, srcH), { stdio: ["ignore", "pipe", "pipe"] });
+  const p = spawn(await resolveTool("ffmpeg"), args, { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   p.stderr.on("data", (d) => {
     // Keep the tail only: showinfo lines are small but a bad file can be chatty.
@@ -246,5 +259,71 @@ export async function decodeGrayFrames(
   }
   const code = await closed;
   if (code !== 0) throw new Error(`ffmpeg exited ${code}: ${stderr.trim().split("\n").slice(-3).join(" | ")}`);
+  return stderr;
+}
+
+/** Decodes the clip at 5 fps into 640 wide gray frames, one `onFrame` call each, and returns the hard cuts found on the way. */
+export async function decodeGrayFrames(
+  src: string,
+  trim: number,
+  srcW: number,
+  srcH: number,
+  onFrame: (frame: GrayImage, index: number) => void,
+): Promise<{ cuts: number[]; width: number; height: number }> {
+  const width = DETECT_WIDTH;
+  const height = detectHeight(srcW, srcH);
+  const stderr = await streamGrayFrames(decodeArgs(src, trim, srcW, srcH), width, height, onFrame);
   return { cuts: parseCutTimes(stderr), width, height };
+}
+
+/**
+ * ffmpeg arguments for the second pass: only the given frames of the 5 fps
+ * sequence `decodeArgs` produces (frame n is at n / 5 seconds), as gray frames
+ * `width` wide. Frames come out in ascending index order, so the k-th frame
+ * read is `indices[k]`. `ranges` are [from, to) frame index runs taking every
+ * `stride`-th frame.
+ */
+export function decodeFramesArgs(src: string, trim: number, srcW: number, srcH: number, ranges: FrameRange[], width: number): string[] {
+  const h = detectHeight(srcW, srcH, width);
+  const pick = ranges.map((r) => `gte(n,${r.from})*lt(n,${r.to})*not(mod(n-${r.from},${r.stride}))`).join("+");
+  return [
+    "-hide_banner", "-nostats", "-loglevel", "error",
+    ...(trim > 0.01 ? ["-ss", trim.toFixed(3)] : []),
+    "-i", src,
+    // setpts renumbers the picked frames at 5 fps, so ffmpeg neither repeats nor drops any to fill the gaps.
+    "-vf", `fps=${DETECT_FPS},select='${pick}',setpts=N/(${DETECT_FPS}*TB),scale=${width}:${h},format=gray`,
+    "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+  ];
+}
+
+/** A run of frame numbers [from, to) of which every `stride`-th (counting from `from`) is wanted. */
+export interface FrameRange {
+  from: number;
+  to: number;
+  stride: number;
+}
+
+/** The frame numbers a list of ranges stands for, in ascending order. */
+export function rangeIndices(ranges: FrameRange[]): number[] {
+  const out: number[] = [];
+  for (const r of ranges) for (let n = r.from; n < r.to; n += r.stride) out.push(n);
+  return out;
+}
+
+/** Decodes just the frames in `ranges` (see `decodeFramesArgs`); `onFrame` gets each one with its frame number. */
+export async function decodeSelectedFrames(
+  src: string,
+  trim: number,
+  srcW: number,
+  srcH: number,
+  ranges: FrameRange[],
+  width: number,
+  onFrame: (frame: GrayImage, frameNumber: number) => void,
+): Promise<void> {
+  const wanted = rangeIndices(ranges);
+  if (!wanted.length) return;
+  const height = detectHeight(srcW, srcH, width);
+  await streamGrayFrames(decodeFramesArgs(src, trim, srcW, srcH, ranges, width), width, height, (img, k) => {
+    if (k < wanted.length) onFrame(img, wanted[k]);
+  });
 }
