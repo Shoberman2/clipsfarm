@@ -75,9 +75,14 @@ export function normalise(s: string): string {
     .replace(/[^a-z0-9]/g, "");
 }
 
-/** Rough sound-alike key: consonant skeleton of the normalised word. */
+/**
+ * Rough sound-alike key: consonant skeleton of the normalised word. A soft g
+ * ("ge", "gi", "gy", "dge") counts as j, so "genson" and "jensen" share a key.
+ */
 export function skeleton(norm: string): string {
   return norm
+    .replace(/dg(?=[eiy])/g, "j")
+    .replace(/g(?=[eiy])/g, "j")
     .replace(/ph/g, "f")
     .replace(/ck/g, "k")
     .replace(/c/g, "k")
@@ -122,6 +127,20 @@ function parts(text: string): Parts {
   const [, lead, core, trail] = m;
   const p = /^(.+?)(['’]s)$/i.exec(core);
   return { lead, core, trail, base: p ? p[1] : core, poss: p ? p[2] : "" };
+}
+
+/** Double quotes, straight and curly: whisper writes them into its text and they dangle on 1-3 word captions. */
+const QUOTES = /["“”„«»]/g;
+
+/** Removes double-quote characters from caption words (apostrophes stay). A word that was only quotes is dropped. */
+export function dropQuotes(words: Word[]): Word[] {
+  const out: Word[] = [];
+  for (const w of words) {
+    const text = w.text.replace(QUOTES, "");
+    if (text === w.text) out.push(w);
+    else if (text.trim()) out.push({ ...w, text });
+  }
+  return out;
 }
 
 // ---------- b. explicit corrections ----------
@@ -216,6 +235,25 @@ export function commonWords(): Set<string> | undefined {
   return common ?? undefined;
 }
 
+let names: Set<string> | undefined | null;
+
+/**
+ * Common US surnames and given names (Census 2010 and SSA baby names, see
+ * assets/words/README.md). A name in this list is only rewritten on a close
+ * spelling match. Undefined if the list can't be read.
+ */
+export function knownNames(): Set<string> | undefined {
+  if (names === undefined) {
+    try {
+      const file = readFileSync(new URL("../assets/words/names-en.txt", import.meta.url), "utf8");
+      names = new Set(file.split(/\r?\n/).filter(Boolean));
+    } catch {
+      names = null;
+    }
+  }
+  return names ?? undefined;
+}
+
 const MAX_TERMS = 60;
 
 /**
@@ -294,9 +332,18 @@ function bestTerm(n: string, terms: Term[], min: number, minSkeleton = 3): { ter
  * Fixes caption words that are clearly a mishearing of a vocabulary term.
  * Conservative on purpose: common words and words that are already
  * vocabulary terms are never touched; a tie between two terms is skipped.
+ * A word that is a known name ("Johnson") needs a close spelling match
+ * (0.8) whatever its case; any other word needs 0.55. `opts.names` replaces
+ * the shipped name list (`null`: pretend it can't be read, which falls back to
+ * guessing from a capital letter in the middle of a sentence).
  */
-export function autoFixNames(words: Word[], vocabulary: string[]): { words: FixedWord[]; fixes: CaptionFix[] } {
+export function autoFixNames(
+  words: Word[],
+  vocabulary: string[],
+  opts: { names?: Set<string> | null } = {},
+): { words: FixedWord[]; fixes: CaptionFix[] } {
   const common = commonWords();
+  const nameList = opts.names === undefined ? knownNames() : opts.names ?? undefined;
   const terms: Term[] = vocabulary
     .map((display) => ({ display, n: normalise(display) }))
     .filter((t) => t.n.length >= 4)
@@ -349,8 +396,11 @@ export function autoFixNames(words: Word[], vocabulary: string[]): { words: Fixe
 
     // A single mis-heard word. Needs 5+ characters; common words and names we already know are left alone.
     if (n.length >= 5 && !known.has(n) && !common.has(n)) {
-      const midSentenceCapital = i > 0 && /^\p{Lu}/u.test(p.core) && !/[.!?]["'”’)]*$/.test(words[i - 1].text);
-      const hit = bestTerm(n, terms, midSentenceCapital ? SIMILAR_CAPITALISED : SIMILAR);
+      // Without the name list, a capital letter in mid-sentence is the only sign of a name.
+      const protectedName = nameList
+        ? nameList.has(n)
+        : i > 0 && /^\p{Lu}/u.test(p.core) && !/[.!?]["'”’)]*$/.test(words[i - 1].text);
+      const hit = bestTerm(n, terms, protectedName ? SIMILAR_CAPITALISED : SIMILAR);
       if (hit) {
         const to = `${hit.term.display}${hit.plural ? "'s" : p.poss}`;
         out.push({ ...w, text: `${p.lead}${to}${p.trail}`, locked: true });
@@ -373,9 +423,9 @@ export interface CleanOptions {
   vocabulary?: string[];
 }
 
-/** Steps a, b, c in order. Returns new words (the input isn't modified) and what was changed. */
+/** Sound tags and double quotes out, then corrections, then name fixes. Returns new words (the input isn't modified) and what was changed. */
 export function cleanCaptionWords(words: Word[], opts: CleanOptions = {}): { words: Word[]; fixes: CaptionFix[] } {
-  const stripped = dropNonSpeech(words);
+  const stripped = dropQuotes(dropNonSpeech(words));
   const explicit = applyCorrections(stripped, opts.corrections);
   const auto = opts.autoFix === false ? { words: explicit.words, fixes: [] as CaptionFix[] } : autoFixNames(explicit.words, opts.vocabulary ?? []);
   return {

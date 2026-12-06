@@ -26,6 +26,8 @@ export interface Signal {
   /** 0..1. A moment two sources agree on always outranks one backed by a single source. */
   strength: number;
   kinds: SignalKind[];
+  /** Start (seconds) of the busiest 10-second slot of the chat, when chat is one of the sources. */
+  peak?: number;
   /** One line saying why, e.g. `12 comments point here; top (1.2k likes): "this part killed me"`. */
   evidence: string;
 }
@@ -154,6 +156,8 @@ interface Lead {
   /** 0..1 within its own source. */
   score: number;
   evidence: string;
+  /** Chat leads: start (seconds) of the busiest 10-second slot. */
+  peak?: number;
 }
 
 export const likesText = (n: number) => (n >= 1000 ? `${(Math.round(n / 100) / 10).toString().replace(/\.0$/, "")}k` : String(n));
@@ -203,6 +207,8 @@ export function parseComments(json: string): Comment[] {
 export const CHAT_BUCKET_SEC = 10;
 const CHAT_MIN_RATIO = 3;
 const CHAT_MIN_MESSAGES = 8;
+/** A chat lead longer than this says where it peaks. */
+const LONG_LEAD_SEC = 60;
 
 /**
  * Offsets (seconds into the video) of the chat messages in a yt-dlp `live_chat`
@@ -262,12 +268,17 @@ export function chatBursts(offsets: number[], duration: number): Lead[] {
   return groups.map((g) => {
     const peak = Math.max(...g.map(([, n]) => n));
     const ratio = peak / Math.max(1, median);
+    const start = Math.max(0, g[0][0] * CHAT_BUCKET_SEC - 20);
+    const end = Math.min(duration, g[g.length - 1][0] * CHAT_BUCKET_SEC + 5);
+    // Chained bursts (a countdown, a long event) make a long lead: say where the chat was busiest.
+    const peakAt = g.find(([, n]) => n === peak)![0] * CHAT_BUCKET_SEC;
     return {
-      start: Math.max(0, g[0][0] * CHAT_BUCKET_SEC - 20),
-      end: Math.min(duration, g[g.length - 1][0] * CHAT_BUCKET_SEC + 5),
+      start,
+      end,
       kind: "chat" as const,
       score: clamp01(1 - Math.exp(-(ratio - 2) / 3)),
-      evidence: `chat ran at ${round1(ratio)}x its usual rate`,
+      evidence: `chat ran at ${round1(ratio)}x its usual rate${end - start > LONG_LEAD_SEC ? `, busiest at ${formatTime(peakAt)}` : ""}`,
+      peak: peakAt,
     };
   });
 }
@@ -319,11 +330,13 @@ export function combineLeads(leads: Lead[], limit = MAX_SIGNALS): Signal[] {
     // Noisy-or of the sources' weighted scores: more agreeing sources only ever raise it.
     const q = 1 - kinds.reduce((rest, k) => rest * (1 - clamp01(KIND_WEIGHT[k] * g.parts.get(k)!.score)), 1);
     const strength = kinds.length === 1 ? 0.55 * q : kinds.length === 2 ? 0.6 + 0.3 * q : 0.9 + 0.1 * q;
+    const peak = g.parts.get("chat")?.peak;
     return {
       start: Math.round(g.start),
       end: Math.round(g.end),
       strength: Math.round(strength * 100) / 100,
       kinds,
+      ...(peak !== undefined ? { peak } : {}),
       evidence: kinds.map((k) => g.parts.get(k)!.evidence).join("; "),
     };
   });

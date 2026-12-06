@@ -6,6 +6,7 @@
  * drawtext/subtitles filters, because many ffmpeg builds (including Homebrew's)
  * ship without libfreetype/libass. This works with any ffmpeg.
  */
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -258,6 +259,38 @@ async function findWhisper(): Promise<string | undefined> {
 }
 
 /**
+ * whisper.cpp arguments for a word-level transcript. `--prompt` alone only
+ * covers the first 30 seconds; with `carryPrompt` (`--carry-initial-prompt`,
+ * whisper.cpp 1.8 and newer) the names are given for the whole clip.
+ */
+export function whisperArgs(model: string, wav: string, outBase: string, prompt?: string, carryPrompt = false): string[] {
+  return [
+    "-m", model, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", outBase, "-np",
+    ...(prompt ? ["--prompt", prompt, ...(carryPrompt ? ["--carry-initial-prompt"] : [])] : []),
+  ];
+}
+
+const carrySupport = new Map<string, Promise<boolean>>();
+
+/** Whether this whisper build knows `--carry-initial-prompt`. Checked once per binary (its `--help`) and remembered. */
+export function whisperSupportsCarry(bin: string): Promise<boolean> {
+  let known = carrySupport.get(bin);
+  if (!known) {
+    known = new Promise<boolean>((resolve) => {
+      let text = "";
+      const p = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "pipe"] });
+      // Help goes to stderr and the exit code varies by build, so read both and ignore the code.
+      p.stdout.on("data", (d) => (text += d));
+      p.stderr.on("data", (d) => (text += d));
+      p.on("error", () => resolve(false));
+      p.on("close", () => resolve(text.includes("--carry-initial-prompt")));
+    });
+    carrySupport.set(bin, known);
+  }
+  return known;
+}
+
+/**
  * Word-level transcript of a local file with whisper.cpp, or undefined if
  * whisper isn't set up. Used for live streams and videos without captions.
  */
@@ -270,7 +303,7 @@ export async function transcribeLocal(videoPath: string, prompt?: string): Promi
     await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav]);
     const base = path.join(tmp, "out");
     // `prompt` (names from the video's metadata) nudges whisper toward the right spellings.
-    await exec(bin, ["-m", WHISPER_MODEL, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", base, "-np", ...(prompt ? ["--prompt", prompt] : [])]);
+    await exec(bin, whisperArgs(WHISPER_MODEL, wav, base, prompt, prompt ? await whisperSupportsCarry(bin) : false));
     const json = JSON.parse(await readFile(`${base}.json`, "utf8")) as {
       transcription: { offsets: { from: number; to: number }; text: string }[];
     };
@@ -449,7 +482,7 @@ export async function renderViral(
         if (opts.focus) plan = focusPlan(opts.focus, duration, width, height, panelAspect);
         else {
           try {
-            const found = await analyzeClip(src, trim, width, height);
+            const found = await analyzeClip(src, trim, width, height, duration);
             plan = planCrop({ dets: found.dets, cuts: found.cuts, duration, srcW: width, srcH: height, panelAspect });
             if (!plan) warnings.push('layout "stack": no face found in this clip, so the normal layout was used. Pass focus ("left", "center", "right" or {x, y}) to aim the close-up by hand.');
           } catch (e) {

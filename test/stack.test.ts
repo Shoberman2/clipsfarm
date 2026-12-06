@@ -8,6 +8,7 @@ import {
   cropFilter,
   cropOrigin,
   cropSize,
+  facelessRanges,
   focusPlan,
   parseFocus,
   planCrop,
@@ -134,14 +135,32 @@ test("planCrop: when mouth motion is inconclusive the close-up stays on the heav
   assert.ok(p.intervals[0].x + p.w / 2 < 500);
 });
 
-test("planCrop: a shot with no face keeps the previous position; before any face it uses the centre", () => {
-  const dets = [...face(980, 300, 4, 8)];
-  const p = plan(dets, [4, 8]);
-  assert.equal(p.intervals.length, 2, JSON.stringify(p.intervals)); // centre, then the face (the last shot keeps it)
-  const [first, second] = p.intervals;
-  assert.ok(Math.abs(first.x + p.w / 2 - SRC_W / 2) <= 2);
-  assert.ok(second.x + p.w / 2 > 900);
-  assert.equal(second.to, 10); // the third shot (no face) kept the position and was joined to it
+test("planCrop: a faceless shot of 1 s or more centres the close-up; a first faceless shot centres too", () => {
+  // Shots: 0-4 no face, 4-8 a face on the right, 8-10 no face again (2 s), 10-14 a face on the left.
+  const dets = [...face(980, 300, 4, 8), ...face(300, 300, 10, 14)];
+  const p = plan(dets, [4, 8, 10], 14);
+  const centres = p.intervals.map((iv) => iv.x + p.w / 2);
+  assert.equal(p.intervals.length, 4, JSON.stringify(p.intervals));
+  assert.ok(Math.abs(centres[0] - SRC_W / 2) <= 2, "first shot: centre");
+  assert.ok(centres[1] > 900, "face on the right");
+  assert.ok(Math.abs(centres[2] - SRC_W / 2) <= 2, "a 2 s shot with no face: centre, not the right-hand face of the shot before");
+  assert.ok(centres[3] < 400);
+  // The centre is vertical too: the crop is as far from the top as from the bottom.
+  assert.ok(Math.abs(p.intervals[2].y * 2 + p.h - SRC_H) <= 2);
+});
+
+test("planCrop: a faceless flash cut under 1 s keeps the previous position", () => {
+  const dets = [...face(980, 300, 0, 4), ...face(300, 300, 4.6, 8)];
+  const p = plan(dets, [4, 4.6], 8);
+  // 0-4 right face, 4-4.6 (0.6 s) no face, 4.6-8 left face.
+  assert.equal(p.intervals.length, 2, JSON.stringify(p.intervals));
+  assert.ok(p.intervals[0].x + p.w / 2 > 900);
+  assert.equal(p.intervals[0].to, 4.6, "the flash joined the shot before it");
+  assert.ok(p.intervals[1].x + p.w / 2 < 400);
+  // Exactly 1 s counts as a real shot.
+  const q = plan([...face(980, 300, 0, 4), ...face(300, 300, 5, 8)], [4, 5], 8);
+  assert.equal(q.intervals.length, 3);
+  assert.ok(Math.abs(q.intervals[1].x + q.w / 2 - SRC_W / 2) <= 2);
 });
 
 test("planCrop: no faces anywhere gives no plan", () => {
@@ -272,4 +291,41 @@ test("boxMotion: still frames give 0, a drift is ignored, a changed patch is not
   assert.equal(boxMotion(make(0), make(0), 15, 10, 45, 30), 0);
   assert.ok(boxMotion(make(2), make(0), 15, 10, 45, 30) < 1); // drifted by 2 px: aligned away
   assert.ok(boxMotion(make(0, true), make(0), 15, 10, 45, 30) > 20);
+});
+
+// ---------- small faces (second pass) ----------
+
+test("buildTracks: a track of small faces needs 3 sightings, even in a short shot", () => {
+  const small = (t: number, x = 480): FaceDet => ({ t, x, y: 400, size: 70, score: 6, small: true });
+  assert.equal(buildTracks([small(0), small(0.4)], 5).length, 0, "two sightings in a 1 s shot");
+  assert.equal(buildTracks([small(0), small(0.4), small(0.8)], 5).length, 1);
+  // Scattered hits at different places never join up.
+  assert.equal(buildTracks([small(0, 100), small(0.4, 700), small(0.8, 1500)], 25).length, 0);
+  // Normal faces still count after one sighting in a short shot.
+  assert.equal(buildTracks([{ t: 0, x: 480, y: 400, size: 70, score: 6 }], 5).length, 1);
+});
+
+test("planCrop: small faces found in the wide shots aim the close-up at them", () => {
+  const woman = (from: number, to: number) => face(480, 420, from, to, { size: 105 }).map((d, i) => ({ ...d, motion: undefined, small: true, t: d.t + 0 * i }));
+  const dets = [...face(960, 400, 0, 4, { size: 420 }), ...woman(4, 9).filter((_, i) => i % 2 === 0)];
+  const p = planCrop({ dets, cuts: [4], duration: 9, srcW: 1920, srcH: 1080, panelAspect: ASPECT })!;
+  assert.equal(p.intervals.length, 2);
+  // The wide shot (4-9 s) is aimed at the face on the left, not at the middle of the table.
+  assert.ok(p.intervals[1].x + p.w / 2 < 900, `close-up centre ${p.intervals[1].x + p.w / 2}`);
+});
+
+test("facelessRanges: only shots without a face track, every 2nd frame, thinner when over the budget", () => {
+  // Shots 0-10 and 14-20 have a face; 10-14 has none.
+  const dets = [...face(640, 300, 0, 10), ...face(640, 300, 14, 20)];
+  assert.deepEqual(facelessRanges(dets, [10, 14], 20), [{ from: 50, to: 70, stride: 2 }]);
+  // Shots are cut on frame numbers of the 5 fps grid: 5.4 s is frame 27.
+  assert.deepEqual(facelessRanges([...face(640, 300, 0, 5.4), ...face(640, 300, 8, 20)], [5.4, 8], 20), [{ from: 27, to: 40, stride: 2 }]);
+  // No cuts and no face at all: one range over the whole clip.
+  assert.deepEqual(facelessRanges([], [], 4), [{ from: 0, to: 21, stride: 2 }]);
+  assert.deepEqual(facelessRanges(face(640, 300, 0, 4), [], 4), []);
+  // A clip that is faceless all the way is thinned to about 1.25 frames per second (every 4th frame of the 5 fps grid).
+  const looked = (r: { from: number; to: number; stride: number }[]) => r.reduce((m, x) => m + Math.ceil((x.to - x.from) / x.stride), 0);
+  const long = facelessRanges([], [], 60);
+  assert.ok(looked(long) <= 60 * 1.25 + 1 && looked(long) >= 60 * 1.25 * 0.7, `${looked(long)} frames`);
+  assert.ok([4, 5].includes(facelessRanges([], [], 600)[0].stride));
 });

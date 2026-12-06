@@ -331,8 +331,14 @@ export function momentsFromSignals(signals: Signal[], segs: TranscriptSegment[],
   const picks: Moment[] = [];
   for (const s of [...signals].sort((a, b) => b.strength - a.strength || a.start - b.start)) {
     if (picks.length >= count) break;
-    const start = s.start;
-    const end = Math.min(duration || Infinity, start + Math.min(Math.max(s.end - s.start, 15), clipSec));
+    let start = s.start;
+    let end = Math.min(duration || Infinity, start + Math.min(Math.max(s.end - s.start, 15), clipSec));
+    if (s.peak !== undefined && s.end - s.start > clipSec) {
+      // A long chat signal (a countdown, a long event): cut around where the chat peaked. Chat reacts
+      // after the moment, so end 10 s after the start of the busiest slot and run back one clip length.
+      end = Math.min(duration || Infinity, s.end, s.peak + 10);
+      start = Math.max(s.start, end - clipSec);
+    }
     if (end - start < 8 || picks.some((p) => start < p.end + 5 && end > p.start - 5)) continue;
     picks.push({ ...snapToSentences({ start, end }, segs), why: s.evidence, evidence: s.evidence });
   }

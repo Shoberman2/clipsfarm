@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyCorrections, autoFixNames, buildVocabulary, cleanCaptionWords, commonWords, dropNonSpeech, parseFixes, skeleton, vocabularyPrompt,
+  applyCorrections, autoFixNames, buildVocabulary, cleanCaptionWords, commonWords, dropNonSpeech, dropQuotes, knownNames, parseFixes, skeleton,
+  vocabularyPrompt,
 } from "../src/captions.js";
-import { dropNonSpeech as viralDrop } from "../src/viral.js";
+import { dropNonSpeech as viralDrop, whisperArgs } from "../src/viral.js";
 import type { Word } from "../src/core.js";
 
 const words = (text: string): Word[] => text.split(" ").map((t, i) => ({ start: i * 0.4, end: i * 0.4 + 0.3, text: t }));
@@ -74,8 +75,8 @@ test("auto fix: 'invidious' becomes NVIDIA's from the title", () => {
 test("auto fix: a capitalised mid-sentence Johnson stays Johnson", () => {
   const vocab = buildVocabulary(NVIDIA);
   assert.equal(texts(cleanCaptionWords(words("then Johnson walked in"), { vocabulary: vocab }).words), "then Johnson walked in");
-  // The same word in lowercase is close enough to the name to be fixed.
-  assert.equal(texts(cleanCaptionWords(words("then johnson walked in"), { vocabulary: vocab }).words), "then Jensen walked in");
+  // Johnson is a known name, so it is protected in lowercase too (YouTube auto-captions write names in lowercase).
+  assert.equal(texts(cleanCaptionWords(words("then johnson walked in"), { vocabulary: vocab }).words), "then johnson walked in");
 });
 
 test("auto fix: common words are never touched", () => {
@@ -134,4 +135,70 @@ test("--fix parsing: pairs separated by ;", () => {
   ]);
   assert.equal(parseFixes(undefined), undefined);
   assert.throws(() => parseFixes("nonsense"), /from=to/);
+});
+
+// ---------- round 2: soft g, the name list, quotes, whisper arguments ----------
+
+test("skeleton: a soft g sounds like j, a hard g does not", () => {
+  assert.equal(skeleton("genson"), skeleton("jensen"));
+  assert.equal(skeleton("genson"), "jnsn");
+  assert.equal(skeleton("gary"), "gr");
+  assert.equal(skeleton("gus"), "gs");
+  assert.equal(skeleton("gold"), "gld");
+  assert.equal(skeleton("edgin"), skeleton("ejin"));
+  assert.equal(skeleton("dodgy"), skeleton("doji"));
+});
+
+test("the name list ships, is lowercase and knows the protected names", () => {
+  const n = knownNames()!;
+  assert.ok(n.size > 5000);
+  for (const w of ["johnson", "jensen", "huang", "smith", "gary"]) assert.ok(n.has(w), w);
+  for (const w of ["genson", "invidious", "apply"]) assert.ok(!n.has(w), w);
+  assert.ok([...n].every((w) => w.length >= 3 && w === w.toLowerCase() && /^[a-z0-9]+$/.test(w)));
+});
+
+test("auto fix: a mid-sentence 'Genson,' becomes 'Jensen,' (soft g)", () => {
+  const r = autoFixNames(words("He said Genson, because of that"), ["Jensen"]);
+  assert.equal(texts(r.words), "He said Jensen, because of that");
+  assert.deepEqual(r.fixes, [{ from: "Genson", to: "Jensen", count: 1, auto: true }]);
+});
+
+test("auto fix: known names are protected whatever their case, other words are fixed at the normal threshold", () => {
+  for (const w of ["Johnson", "johnson", "JOHNSON,"]) assert.equal(texts(autoFixNames(words(`then ${w} came`), ["Jensen"]).words), `then ${w} came`);
+  // A capitalised word that is not a name, and the same word in lowercase and at the start of a sentence.
+  for (const w of ["Genson", "genson"]) assert.equal(texts(autoFixNames(words(`then ${w} came`), ["Jensen"]).words), "then Jensen came");
+  assert.equal(texts(autoFixNames(words("Genson came"), ["Jensen"]).words), "Jensen came");
+  // A known name that is close enough (0.83) is still fixed.
+  assert.equal(texts(autoFixNames(words("then Jenson came"), ["Jensen"]).words), "then Jensen came");
+});
+
+test("auto fix: without the name list it falls back to the mid-sentence capital rule", () => {
+  const fix = (text: string) => texts(autoFixNames(words(text), ["Jensen"], { names: null }).words);
+  assert.equal(fix("then Johnson walked in"), "then Johnson walked in"); // capital in mid-sentence: 0.8
+  assert.equal(fix("then johnson walked in"), "then Jensen walked in"); // the old behaviour
+  assert.equal(fix("Johnson walked in"), "Jensen walked in");
+  // An explicit list replaces the shipped one.
+  assert.equal(texts(autoFixNames(words("then johnson walked in"), ["Jensen"], { names: new Set(["johnson"]) }).words), "then johnson walked in");
+});
+
+test("dropQuotes removes straight and curly double quotes, keeps apostrophes", () => {
+  const out = dropQuotes(words('He said, "Genson, because “work” and „x“ «y» it\'s ‘ok’ "'));
+  assert.equal(texts(out), "He said, Genson, because work and x y it's ‘ok’");
+  assert.equal(texts(dropQuotes(words('lifetime." That\'s'))), "lifetime. That's");
+  assert.equal(texts(dropQuotes(words('" "" ok'))), "ok");
+  const input = words('"a"');
+  assert.equal(dropQuotes(input)[0].start, input[0].start);
+});
+
+test("cleanCaptionWords strips quotes and fixes the name in one pass", () => {
+  const r = cleanCaptionWords(words('He said, "Genson, because of NVIDIA\'s work." That\'s time'), { vocabulary: buildVocabulary(NVIDIA) });
+  assert.equal(texts(r.words), "He said, Jensen, because of NVIDIA's work. That's time");
+});
+
+test("whisperArgs: the prompt covers the whole clip only when whisper supports --carry-initial-prompt", () => {
+  const base = ["-m", "m.bin", "-f", "a.wav", "-ml", "1", "-sow", "-oj", "-of", "out", "-np"];
+  assert.deepEqual(whisperArgs("m.bin", "a.wav", "out"), base);
+  assert.deepEqual(whisperArgs("m.bin", "a.wav", "out", undefined, true), base);
+  assert.deepEqual(whisperArgs("m.bin", "a.wav", "out", "NVIDIA, Jensen", false), [...base, "--prompt", "NVIDIA, Jensen"]);
+  assert.deepEqual(whisperArgs("m.bin", "a.wav", "out", "NVIDIA, Jensen", true), [...base, "--prompt", "NVIDIA, Jensen", "--carry-initial-prompt"]);
 });
