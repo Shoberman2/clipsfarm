@@ -114,7 +114,7 @@ clipsfarm clip https://youtu.be/75-H-i9ctkE 6 14.4 --viral --layout stack \
   --title "Astronauts celebrate July 4th from 250 miles up"
 ```
 
-The close-up finds faces by itself. When a shot has several people it follows the one whose mouth moves most, and it re-aims at every camera cut. If the automatic choice is wrong, aim it by hand, which skips face detection:
+The close-up finds faces by itself. When a shot has several people it follows the one whose mouth moves most, and it re-aims at every camera cut. A speaker who walks across the shot is followed with a smooth pan; one who stays put gets a steady close-up. If the automatic choice is wrong, aim it by hand, which skips face detection:
 
 ```bash
 clipsfarm clip <url> 6 14.4 --viral --layout stack --focus left        # left | center | right
@@ -131,7 +131,7 @@ Use it for talking heads, interviews and podcasts. Leave it off for screen recor
 
 Auto-captions get names wrong, and a misspelled name burned into a video is the fastest way to look careless. clipsfarm cleans the caption words before it draws them:
 
-1. **Sound tags are removed**: `[snorts]`, `[laughter]`, `[music]`, `(applause)`, `♪`, `>>` and the like.
+1. **Sound tags are removed**: `[snorts]`, `[laughter]`, `[music]`, `(applause)`, `♪`, `>>` and the like. A tag glued to a word loses only the tag: `[Music]Welcome` shows as WELCOME.
 2. **Your corrections** replace words: `--fix "open ai=OpenAI"` on the command line (repeat the flag, or separate pairs with `;`), or `corrections` in a job. Matching ignores case and punctuation, and `from` may be several words.
 3. **Double quotes are removed.** whisper writes them into its text, and because captions show one to three words at a time they would dangle (`"GENSON,`). Apostrophes stay.
 4. **Names are fixed automatically** from the video's title, channel, chapters, tags and the start of its description. YouTube wrote "invidious" where the speaker said "NVIDIA's", and whisper wrote "Genson" for "Jensen"; with a title like "How NVIDIA's Jensen Huang…" the captions read NVIDIA'S and JENSEN. It is conservative on purpose: it only touches words that sound like one of those names, never common English words ("apply" stays "apply" next to "Apple"), and it skips ties. Real names get extra protection: a word on a list of common US surnames and given names is only rewritten when it is spelled almost the same, so "Johnson" never becomes "Jensen". Turn it off with `--no-autofix` or `autoFix: false`.
