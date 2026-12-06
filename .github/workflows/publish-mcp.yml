@@ -56,13 +56,23 @@ jobs:
           tar xzf "$archive" mcp-publisher
           rm -f "$archive" "$archive.sigstore.json"
 
-      - name: Check the npm package for this version exists
+      - name: Check the versions agree and the npm package exists
         if: github.event_name == 'push' || inputs.publish
         run: |
           set -euo pipefail
           version="$(jq -r .version server.json)"
           package="$(jq -r '.packages[0].identifier' server.json)"
-          echo "server.json is version $version of $package"
+          package_version="$(jq -r '.packages[0].version' server.json)"
+          npm_version="$(jq -r .version package.json)"
+          echo "server.json is version $version of $package (package $package_version); package.json is $npm_version"
+          if [ "$version" != "$package_version" ] || [ "$version" != "$npm_version" ]; then
+            echo "::error::server.json and package.json disagree on the version. Bump them together."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in server.json."
+            exit 1
+          fi
           npm view "$package@$version" version
 
       - name: Log in to the MCP Registry
