@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { createClip, formatTime, getTranscript, getVideoInfo, parseTime, searchTranscript, type ClipResult } from "./core.js";
 import { nextPreviews } from "./preview.js";
+import { registerLiveTools } from "./live.js";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${(e as Error).message}` }], isError: true });
@@ -77,7 +78,7 @@ export async function startMcpServer(defaultOutDir: string) {
   server.registerTool(
     "get_video_info",
     {
-      description: "Get a YouTube video's title, channel, duration, chapters and liveStatus (\"is_live\" means it's streaming now: clip it with times relative to \"now\"). Use chapters to find natural clip boundaries.",
+      description: "Get a YouTube video's title, channel, duration, chapters and liveStatus (\"is_live\" means it's streaming now: clip it with times relative to \"now\", read what was just said with get_live_transcript, or clip it automatically with follow_live). Use chapters to find natural clip boundaries.",
       inputSchema: { url: z.string().describe("YouTube URL") },
     },
     async ({ url }) => {
@@ -93,7 +94,7 @@ export async function startMcpServer(defaultOutDir: string) {
     "get_transcript",
     {
       description:
-        "Get the timestamped transcript of a YouTube video. Optionally limit to a time window to keep output small. Read it to decide which moments to clip. Pick moments that entertain, not ones that merely explain: humor, conflict, surprise, a story with stakes and a payoff, raw emotion, a quotable line, or something new to learn that a viewer would repeat to a friend ([laughter] is a strong sign). Start at the sentence that hooks and end right after the payoff. Fewer great clips beat more boring ones.",
+        "Get the timestamped transcript of a YouTube video. Optionally limit to a time window to keep output small. Not for streams that are live now (no captions yet): use get_live_transcript. Read it to decide which moments to clip. Pick moments that entertain, not ones that merely explain: humor, conflict, surprise, a story with stakes and a payoff, raw emotion, a quotable line, or something new to learn that a viewer would repeat to a friend ([laughter] is a strong sign). Start at the sentence that hooks and end right after the payoff. Fewer great clips beat more boring ones.",
       inputSchema: {
         url: z.string(),
         lang: z.string().optional().describe('Caption language code, default "en"'),
@@ -352,6 +353,8 @@ export async function startMcpServer(defaultOutDir: string) {
       }
     },
   );
+
+  registerLiveTools(server, defaultOutDir);
 
   await server.connect(new StdioServerTransport());
 }

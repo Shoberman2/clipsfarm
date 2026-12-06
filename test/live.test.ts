@@ -1,0 +1,590 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// Isolate state before the modules read CLIPSFARM_HOME.
+process.env.CLIPSFARM_HOME = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-live-home-"));
+process.env.CLIPSFARM_NO_NOTIFY = "1";
+const live = await import("../src/live.js");
+const watch = await import("../src/watch.js");
+import type { ClipJob, HlsSegment, RawInfo, Word } from "../src/core.js";
+import type { LiveDeps, LiveEvent, LiveWord } from "../src/live.js";
+
+const T0 = Date.parse("2026-12-06T18:00:00.000Z");
+
+/** Words as the rolling transcript stores them. */
+function lw(texts: string[], startMs: number, stepMs = 500, firstId = 0): LiveWord[] {
+  return texts.map((text, i) => ({
+    id: firstId + i,
+    start: startMs + i * stepMs,
+    end: startMs + i * stepMs + stepMs - 50,
+    text,
+    norm: live.normalizeWord(text),
+  }));
+}
+
+// ---------- phrases ----------
+
+test("normalizeWord lowercases and strips punctuation and accents", () => {
+  assert.equal(live.normalizeWord("Don't!"), "dont");
+  assert.equal(live.normalizeWord("“Café,”"), "cafe");
+  assert.equal(live.normalizeWord("—"), "");
+});
+
+test("parsePhrases splits on commas and newlines, drops empties and duplicates", () => {
+  const p = live.parsePhrases(["Breaking news, let me be clear", "breaking NEWS!\n  thank you "]);
+  assert.deepEqual(p.map((x) => x.words.join(" ")), ["breaking news", "let me be clear", "thank you"]);
+  assert.deepEqual(live.parsePhrases(undefined), []);
+  assert.deepEqual(live.parsePhrases([" , ,"]), []);
+});
+
+test("fuzzy matching: one letter off only on words of 5 or more letters", () => {
+  assert.ok(live.wordMatches("goverment", "government"));
+  assert.ok(live.wordMatches("senatr", "senate"));
+  assert.ok(live.wordMatches("presidant", "president"));
+  assert.ok(!live.wordMatches("cat", "car"), "short words must match exactly");
+  assert.ok(!live.wordMatches("news", "newt"), "4-letter words must match exactly");
+  assert.ok(!live.wordMatches("goverxment", "gooernment"), "two edits is too far");
+  assert.ok(live.withinOneEdit("abcde", "abde"));
+  assert.ok(!live.withinOneEdit("abcde", "badce"));
+});
+
+test("findPhrases: multi-word, punctuation, reported once however often it is scanned", () => {
+  const words = lw(["So", "breaking", "News,", "from", "the", "capital"], T0);
+  const phrases = live.parsePhrases(["breaking news"]);
+  const hits = live.findPhrases(words, phrases, 0);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].startMs, T0 + 500);
+  assert.equal(hits[0].startId, 1);
+  assert.equal(hits[0].endId, 2);
+  // Scanning again from after the phrase finds nothing; scanning from a word inside it still finds it once (last word new).
+  assert.equal(live.findPhrases(words, phrases, 3).length, 0);
+  assert.equal(live.findPhrases(words, phrases, 2).length, 1);
+  assert.equal(live.findPhrases(words, phrases, 1).length, 1);
+});
+
+test("findPhrases: a phrase split across two passes is found when its last word arrives", () => {
+  const roll = new live.RollingTranscript();
+  const phrases = live.parsePhrases(["let me be clear"]);
+  const first = roll.nextId;
+  roll.add([{ start: T0, end: T0 + 400, text: "Let" }, { start: T0 + 500, end: T0 + 900, text: "me" }, { start: T0 + 1000, end: T0 + 1400, text: "be" }], T0 + 60_000);
+  assert.equal(live.findPhrases(roll.words, phrases, first).length, 0);
+  const second = roll.nextId;
+  roll.add([{ start: T0 + 1500, end: T0 + 1900, text: "clear." }], T0 + 60_000);
+  assert.equal(live.findPhrases(roll.words, phrases, second).length, 1);
+});
+
+test("findPhrases: words far apart in time are not one phrase", () => {
+  const words = [...lw(["breaking"], T0), ...lw(["news"], T0 + 30_000, 500, 1)];
+  assert.equal(live.findPhrases(words, live.parsePhrases(["breaking news"]), 0).length, 0);
+});
+
+// ---------- rolling transcript ----------
+
+test("rolling transcript de-duplicates replayed overlap even when whisper re-times words", () => {
+  const roll = new live.RollingTranscript();
+  const w = (text: string, s: number) => ({ start: T0 + s, end: T0 + s + 400, text });
+  roll.add([w("one", 0), w("two", 1000), w("three", 2000), w("four", 3000)], T0 + 10_000);
+  // The next window replays the overlap with slightly different timings.
+  const added = roll.add([w("two", 1150), w("three", 1900), w("four", 3100), w("five", 4000), w("six", 5000)], T0 + 15_000);
+  assert.deepEqual(added.map((x) => x.text), ["five", "six"]);
+  assert.deepEqual(roll.words.map((x) => x.text), ["one", "two", "three", "four", "five", "six"]);
+  assert.deepEqual(roll.words.map((x) => x.id), [0, 1, 2, 3, 4, 5]);
+});
+
+test("rolling transcript holds back a word cut at the end of the window and repairs it next pass", () => {
+  const roll = new live.RollingTranscript();
+  roll.add([{ start: T0, end: T0 + 400, text: "the" }, { start: T0 + 9000, end: T0 + 9900, text: "gover" }], T0 + 10_000);
+  assert.deepEqual(roll.words.map((x) => x.text), ["the"], "the cut word waits");
+  roll.add([{ start: T0 + 9000, end: T0 + 10_300, text: "government" }, { start: T0 + 11_000, end: T0 + 11_400, text: "said" }], T0 + 20_000);
+  assert.deepEqual(roll.words.map((x) => x.text), ["the", "government", "said"]);
+  // With `final` nothing is held back.
+  const r2 = new live.RollingTranscript();
+  r2.add([{ start: T0, end: T0 + 9900, text: "end" }], T0 + 10_000, true);
+  assert.equal(r2.words.length, 1);
+});
+
+test("rolling transcript keeps ten minutes and ids keep counting", () => {
+  const roll = new live.RollingTranscript();
+  for (let m = 0; m < 14; m++) roll.add([{ start: T0 + m * 60_000, end: T0 + m * 60_000 + 400, text: `w${m}` }], T0 + m * 60_000 + 30_000);
+  assert.deepEqual(roll.words.map((x) => x.text), ["w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12", "w13"]);
+  assert.equal(roll.words[roll.words.length - 1].id, 13);
+  assert.equal(roll.nextId, 14);
+});
+
+test("punctuation-only tokens are not committed", () => {
+  const roll = new live.RollingTranscript();
+  roll.add([{ start: T0, end: T0 + 300, text: "-" }, { start: T0 + 400, end: T0 + 700, text: "hi" }], T0 + 60_000);
+  assert.deepEqual(roll.words.map((x) => x.text), ["hi"]);
+});
+
+// ---------- wall-clock mapping ----------
+
+const seg = (seq: number, start: number, pdt?: number, dur = 5): HlsSegment => ({ seq, start, dur, url: `s${seq}`, pdt });
+
+test("SegmentClock keeps real times and reports a wall clock", () => {
+  const c = new live.SegmentClock(() => T0);
+  const segs = [seg(10, 0, T0), seg(11, 5, T0 + 5000)];
+  assert.equal(c.stamp(segs), segs);
+  assert.equal(c.wallClock, true);
+});
+
+test("SegmentClock without pdt anchors the live edge to now and stays consistent between polls", () => {
+  let now = T0;
+  const c = new live.SegmentClock(() => now);
+  const first = c.stamp([seg(100, 0, undefined), seg(101, 5, undefined), seg(102, 10, undefined)]);
+  assert.equal(c.wallClock, false);
+  assert.equal(first[2].pdt, T0 - 5000, "last segment ends at now");
+  assert.equal(first[0].pdt, T0 - 15_000);
+  now = T0 + 20_000;
+  const second = c.stamp([seg(101, 0, undefined), seg(102, 5, undefined), seg(103, 10, undefined), seg(104, 15, undefined)]);
+  assert.equal(second[0].pdt, first[1].pdt, "known segments keep their time");
+  assert.equal(second[3].pdt, first[2].pdt! + 5000 + 5000);
+});
+
+test("segEnd and the stall detector", () => {
+  assert.equal(live.segEnd(seg(1, 0, T0)), T0 + 5000);
+  const s = new live.StallDetector(T0);
+  assert.equal(s.seen(5, T0 + 5000), 0);
+  assert.equal(s.seen(5, T0 + 20_000), 15_000);
+  assert.equal(s.seen(5, T0 + 65_000), 60_000, "60 s without a new segment");
+  assert.equal(s.seen(6, T0 + 70_000), 0, "a new segment resets it");
+});
+
+test("pickListenFormat prefers the smallest audio-only rendition, then the smallest muxed one", () => {
+  const f = (o: object) => ({ format_id: "1", url: "u", protocol: "m3u8_native", ...o });
+  const audio = live.pickListenFormat({
+    formats: [f({ format_id: "234", url: "a234", vcodec: "none", acodec: null, tbr: 130 }), f({ format_id: "233", url: "a233", vcodec: "none", acodec: null, tbr: 50 }), f({ format_id: "94", url: "v", vcodec: "avc1", acodec: "mp4a", height: 480 })],
+  } as never);
+  assert.deepEqual(audio, { url: "a233", audioOnly: true });
+  const muxed = live.pickListenFormat({
+    formats: [f({ url: "m480", vcodec: "avc1", acodec: "mp4a", height: 480 }), f({ url: "m240", vcodec: "avc1", acodec: "mp4a", height: 240 }), f({ url: "vo", vcodec: "avc1", acodec: "none", height: 144 })],
+  } as never);
+  assert.deepEqual(muxed, { url: "m240", audioOnly: false });
+  assert.throws(() => live.pickListenFormat({ formats: [f({ vcodec: "avc1", acodec: "none", height: 144 })] } as never), /no HLS rendition with audio/);
+});
+
+// ---------- header text ----------
+
+test("header: the sentence the phrase is in, at most 10 words, capitalised, no trailing punctuation", () => {
+  const words = lw("Good evening everyone. we begin with breaking news from the capital today, where the senate passed it. Next up".split(" "), T0);
+  const at = (t: string) => words.findIndex((w) => w.text === t);
+  const h = live.headerFromSentence(words, words[at("breaking")].id, words[at("news")].id);
+  assert.equal(h, "Breaking news from the capital today, where the senate passed");
+  const short = lw("Wow. That was breaking news!".split(" "), T0);
+  assert.equal(live.headerFromSentence(short, short[3].id, short[4].id), "That was breaking news");
+  // A phrase late in a long sentence stays inside the 10 words.
+  const long = lw("a b c d e f g h i j k l m n o p q.".split(" "), T0);
+  assert.equal(live.headerFromSentence(long, long[15].id, long[15].id), "H i j k l m n o p q");
+  assert.equal(live.headerFromSentence(long, 999, 999), undefined);
+});
+
+// ---------- planning ----------
+
+const planner = (o: Partial<{ before: number; after: number; cooldownSec: number; maxClips: number }> = {}) =>
+  new live.TriggerPlanner({ before: 20, after: 10, cooldownSec: 90, maxClips: 20, ...o });
+const ids = { startId: 1, endId: 2 };
+
+test("planner: a trigger becomes before/after around the phrase and waits for the end to air", () => {
+  const p = planner();
+  const out = p.addPhrase("breaking news", T0 + 100_000, ids);
+  assert.equal(out.kind, "added");
+  const clip = (out as { clip: { startMs: number; endMs: number } }).clip;
+  assert.equal(clip.startMs, T0 + 80_000);
+  assert.equal(clip.endMs, T0 + 110_000);
+  assert.equal(p.takeReady(T0 + 112_000).length, 0, "end has not aired plus the margin");
+  assert.equal(p.takeReady(T0 + 113_000).length, 1);
+  assert.equal(p.takeReady(T0 + 200_000).length, 0, "only once");
+});
+
+test("planner: cooldown is per phrase", () => {
+  const p = planner();
+  assert.equal(p.addPhrase("a", T0, ids).kind, "added");
+  assert.equal(p.addPhrase("a", T0 + 60_000, ids).kind, "skipped");
+  p.takeReady(T0 + 100_000); // cut the first clip so the second one cannot merge into it
+  assert.equal(p.addPhrase("b", T0 + 300_000, ids).kind, "added");
+  assert.equal(p.addPhrase("a", T0 + 80_000, ids).kind, "skipped", "still within 90 s of the first hit");
+  assert.equal(p.addPhrase("a", T0 + 400_000, ids).kind, "added");
+});
+
+test("planner: overlapping triggers merge while waiting, and are skipped once cutting", () => {
+  const p = planner({ cooldownSec: 0 });
+  p.addPhrase("a", T0 + 100_000, ids);
+  const merged = p.addPhrase("b", T0 + 108_000, ids);
+  assert.equal(merged.kind, "merged");
+  assert.equal(p.clips.length, 1);
+  assert.equal(p.clips[0].startMs, T0 + 80_000);
+  assert.equal(p.clips[0].endMs, T0 + 118_000);
+  assert.equal(p.clips[0].triggers.length, 2);
+  p.takeReady(T0 + 200_000);
+  const late = p.addPhrase("c", T0 + 110_000, ids);
+  assert.equal(late.kind, "skipped");
+  assert.match((late as { reason: string }).reason, /already being cut/);
+});
+
+test("planner: merging never builds a clip longer than 120 s", () => {
+  const p = planner({ cooldownSec: 0 });
+  let t = T0 + 100_000;
+  let skipped = 0;
+  for (let i = 0; i < 12; i++, t += 9000) if (p.addPhrase(`p${i}`, t, ids).kind === "skipped") skipped++;
+  assert.ok(skipped > 0);
+  assert.ok(p.clips.every((c) => c.endMs - c.startMs <= 120_000));
+});
+
+test("planner: stops at maxClips", () => {
+  const p = planner({ maxClips: 2, cooldownSec: 0 });
+  assert.equal(p.addPhrase("a", T0 + 100_000, ids).kind, "added");
+  assert.equal(p.addPhrase("a", T0 + 200_000, ids).kind, "added");
+  assert.equal(p.full, true);
+  const third = p.addPhrase("a", T0 + 300_000, ids);
+  assert.equal(third.kind, "skipped");
+  assert.match((third as { reason: string }).reason, /limit/);
+});
+
+test("planner: AI moments use their own edges and skip anything overlapping a planned clip", () => {
+  const p = planner();
+  assert.equal(p.addMoment({ startMs: T0 + 10_000, endMs: T0 + 50_000, hook: "Hook" }).kind, "added");
+  assert.equal(p.addMoment({ startMs: T0 + 40_000, endMs: T0 + 80_000 }).kind, "skipped");
+  assert.equal(p.addPhrase("x", T0 + 90_000, ids).kind, "added", "a phrase whose clip starts after the AI clip ends");
+  assert.equal(p.clips[0].hook, "Hook");
+});
+
+test("planner: at the end of the stream waiting clips are cut up to the live edge", () => {
+  const p = planner();
+  p.addPhrase("a", T0 + 100_000, ids); // wants until +110 s
+  const ready = p.takeReady(T0 + 106_000, 3000, true);
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].endMs, T0 + 105_500);
+  const q = planner();
+  q.addPhrase("a", T0 + 100_000, { startId: 1, endId: 1 });
+  q.clips[0].startMs = T0 + 104_000; // almost nothing aired of it
+  assert.equal(q.takeReady(T0 + 105_000, 3000, true).length, 0);
+  assert.equal(q.clips[0].state, "failed");
+});
+
+// ---------- CLI flags ----------
+
+test("flags: repeated --when (joined by the parser) and comma lists become phrases; --for parses units", () => {
+  assert.deepEqual(live.phrasesFromFlag("breaking news\nlet me be clear, thank you"), ["breaking news", "let me be clear", "thank you"]);
+  assert.deepEqual(live.phrasesFromFlag(true), []);
+  assert.equal(live.parseDuration("3m"), 3);
+  assert.equal(live.parseDuration("90s"), 1.5);
+  assert.equal(live.parseDuration("2h"), 120);
+  assert.equal(live.parseDuration("45"), 45);
+  assert.throws(() => live.parseDuration("soon"), /Invalid duration/);
+  const o = live.followOptionsFromFlags(["https://youtu.be/x"], { when: "a\nb, c", ai: true, for: "3m", before: "15", plain: true, title: "Hi" }, "/tmp/out");
+  assert.deepEqual(o.phrases, ["a", "b", "c"]);
+  assert.equal(o.ai, true);
+  assert.equal(o.minutes, 3);
+  assert.equal(o.before, 15);
+  assert.equal(o.style, "plain");
+  assert.equal(o.title, "Hi");
+  assert.equal(o.outDir, "/tmp/out");
+  assert.throws(() => live.followOptionsFromFlags([], {}, "/tmp"), /usage/);
+  assert.throws(() => live.followOptionsFromFlags(["u"], { before: "x" }, "/tmp"), /--before must be a number/);
+});
+
+// ---------- a whole follow, every dependency faked ----------
+
+interface Said {
+  at: number;
+  words: string[];
+}
+
+/**
+ * A fake world: a stream that started at T0, a clock that only moves when the
+ * follow sleeps, and a script of what is said and when.
+ */
+function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: Said[]; filler?: boolean; pdt?: boolean }) {
+  const lag = o.lagMs ?? 6000;
+  let now = o.startNow;
+  const jobs: { job: ClipJob; at: number; edge: number }[] = [];
+  const recorded: { clip: string; note: string; watchId: string; videoId: string }[] = [];
+  const words: { start: number; end: number; text: string }[] = [];
+  for (const s of o.speech) s.words.forEach((text, i) => words.push({ start: s.at + i * 400, end: s.at + i * 400 + 350, text }));
+  if (o.filler) for (let t = T0; t < T0 + 20 * 60_000; t += 1000) if (!words.some((w) => Math.abs(w.start - t) < 400)) words.push({ start: t, end: t + 300, text: "blah" });
+  const edgeAt = (t: number) => {
+    const limit = Math.min(t - lag, o.endsAt ?? Infinity);
+    return T0 + Math.floor((limit - T0) / 5000) * 5000;
+  };
+  const playlist = (t: number): HlsSegment[] => {
+    const edge = edgeAt(t);
+    const last = (edge - T0) / 5000;
+    const firstIdx = Math.max(0, last - 120);
+    const out: HlsSegment[] = [];
+    for (let idx = firstIdx; idx < last; idx++) out.push({ seq: 1000 + idx, start: (idx - firstIdx) * 5, dur: 5, url: `seg${idx}`, pdt: o.pdt === false ? undefined : T0 + idx * 5000 });
+    return out;
+  };
+  const info = {
+    id: "abc123",
+    title: "Test Stream",
+    channel: "Test Channel",
+    duration: null,
+    is_live: true,
+    live_status: "is_live",
+    formats: [{ format_id: "233", url: "http://fake/audio.m3u8", protocol: "m3u8_native", vcodec: "none", acodec: null, tbr: 50 }],
+  } as unknown as RawInfo;
+  const events: LiveEvent[] = [];
+  const deps: Partial<LiveDeps> = {
+    getInfo: async () => (o.endsAt !== undefined && now - lag > o.endsAt + 20_000 ? ({ ...info, is_live: false, live_status: "was_live" } as RawInfo) : info),
+    fetchPlaylist: async () => {
+      const p = playlist(now);
+      if (!p.length) throw new Error("Live playlist is empty.");
+      return p;
+    },
+    transcribe: async (segs) => {
+      const base = (segs[0].pdt ?? now - lag - segs.length * 5000) as number;
+      const end = base + segs.reduce((n, s) => n + s.dur * 1000, 0);
+      return words.filter((w) => w.start >= base && w.end <= end).map((w): Word => ({ start: (w.start - base) / 1000, end: (w.end - base) / 1000, text: w.text }));
+    },
+    hasClaude: async () => true,
+    cutClip: async (job) => {
+      jobs.push({ job, at: now, edge: edgeAt(now) });
+      return { ok: true, job, path: path.join("/clips", `clip${jobs.length}.mp4`), elapsedMs: 5 };
+    },
+    record: async (c) => {
+      recorded.push({ clip: c.clip, note: c.note, watchId: c.watchId, videoId: c.videoId });
+      await watch.addInboxClip({ watchId: c.watchId, videoId: c.videoId, url: c.url, title: c.title, channel: c.channel, foundAt: new Date(now).toISOString() }, c.clip, c.note);
+    },
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+      // Let real I/O (the inbox file) make progress between fake polls.
+      await new Promise((r) => setTimeout(r, 3));
+    },
+    whisperReady: () => true,
+  };
+  return { deps, jobs, recorded, events, info, clock: () => now };
+}
+
+test("a whole follow: phrase heard, clip waits for its end to air, inbox item recorded, cooldown respected", async () => {
+  const said = T0 + 150_000;
+  const w = world({
+    startNow: T0 + 130_000,
+    speech: [
+      { at: said - 3000, words: ["Good", "evening", "everyone."] },
+      { at: said, words: ["Breaking", "news", "from", "the", "capital", "today,", "the", "senate", "passed", "it."] },
+      // 40 s later: within the 90 s cooldown, must not trigger again.
+      { at: said + 40_000, words: ["More", "breaking", "news", "now."] },
+      // 5 minutes later: a second clip.
+      { at: said + 300_000, words: ["Breaking", "news", "again."] },
+    ],
+  });
+  const events: LiveEvent[] = [];
+  const h = await live.followLive({ url: "https://youtu.be/abc123", phrases: ["breaking news"], minutes: 8, outDir: "/clips", deps: w.deps, onEvent: (e) => events.push(e) });
+  assert.equal(h.id, "live-abc123");
+  await h.done;
+
+  assert.equal(w.jobs.length, 2, JSON.stringify(events.map((e) => e.message)));
+  const [a, b] = w.jobs;
+  assert.equal(a.job.start, new Date(said - 20_000).toISOString());
+  assert.equal(a.job.end, new Date(said + 10_000).toISOString());
+  assert.equal(a.job.style, "viral");
+  assert.equal(a.job.title, "Breaking news from the capital today, the senate passed it");
+  assert.equal(a.job.url, "https://youtu.be/abc123");
+  assert.ok(a.edge >= said + 10_000 + 3000, "cut only after the end had aired plus the margin");
+  assert.equal(b.job.start, new Date(said + 300_000 - 20_000).toISOString());
+  assert.equal(b.job.title, "Breaking news again");
+
+  const st = h.status();
+  assert.equal(st.state, "stopped");
+  assert.equal(st.reason, "time is up");
+  assert.equal(st.triggers, 2);
+  assert.deepEqual(st.clips, ["/clips/clip1.mp4", "/clips/clip2.mp4"]);
+  assert.equal(st.pending, 0);
+  assert.equal(st.wallClock, true);
+  assert.ok(st.heardSec > 400);
+  assert.ok(!events.some((e) => e.type === "skipped"), "cooldown skips are silent");
+  assert.ok(events.some((e) => e.type === "heard"));
+  const clipEvent = events.find((e) => e.type === "clip") as Extract<LiveEvent, { type: "clip" }>;
+  assert.ok(clipEvent.delaySec >= 13 && clipEvent.delaySec < 60, `delay ${clipEvent.delaySec}`);
+
+  // The inbox item: one per stream, with every clip and a note per clip.
+  const inbox = await watch.getInbox({ watchId: "live:abc123" });
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].status, "clipped");
+  assert.equal(inbox[0].videoId, "abc123");
+  assert.equal(inbox[0].title, "Test Stream");
+  assert.deepEqual(inbox[0].clips, ["/clips/clip1.mp4", "/clips/clip2.mp4"]);
+  assert.match(inbox[0].note!, /phrase "breaking news" said at/);
+  assert.equal(inbox[0].note!.split("\n").length, 2);
+});
+
+test("a follow stops by itself when the stream ends, cutting a clip whose end never aired up to the edge", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 12_000, words: ["Thank", "you", "all", "for", "watching."] }] });
+  const h = await live.followLive({ url: "u", phrases: ["thank you"], minutes: 30, outDir: "/clips", deps: w.deps });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.equal(w.jobs.length, 1);
+  const end = Date.parse(w.jobs[0].job.end as string);
+  assert.ok(end <= endsAt, "clamped to what aired");
+  assert.ok(end > endsAt - 3000);
+});
+
+test("a stalled playlist is the end of the stream after 60 s", async () => {
+  const w = world({ startNow: T0 + 150_000, endsAt: T0 + 100_000, lagMs: 6000, speech: [] });
+  const h = await live.followLive({ url: "u", phrases: ["x"], minutes: 30, outDir: "/clips", deps: { ...w.deps, getInfo: async () => w.info } });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.ok(w.clock() - (T0 + 150_000) <= 200_000, "gave up soon, not at the 30 minute limit");
+});
+
+test("a follow without wall-clock times cuts with offsets from the live edge and says so", async () => {
+  const said = T0 + 150_000;
+  const w = world({ startNow: T0 + 130_000, pdt: false, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+  const h = await live.followLive({ url: "u", phrases: ["breaking news"], minutes: 4, outDir: "/clips", deps: w.deps });
+  await h.done;
+  assert.equal(h.status().wallClock, false);
+  assert.equal(w.jobs.length, 1);
+  const { start, end } = w.jobs[0].job;
+  assert.equal(typeof start, "number");
+  assert.ok((start as number) < -20 && (start as number) > -80, `start ${start}`);
+  assert.ok(end === "now" || (typeof end === "number" && end < 0));
+});
+
+test("stop() lets a triggered clip finish first", async () => {
+  const said = T0 + 150_000;
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+  const events: LiveEvent[] = [];
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 60,
+    outDir: "/clips",
+    deps: w.deps,
+    onEvent: (e) => {
+      events.push(e);
+      if (e.type === "trigger") void h.stop();
+    },
+  });
+  await h.done;
+  assert.equal(h.status().reason, "stopped");
+  assert.equal(w.jobs.length, 1, "the clip already triggered was still cut");
+  assert.ok(w.jobs[0].edge >= Date.parse(w.jobs[0].job.end as string) + 3000);
+});
+
+test("AI spotting: a picked moment becomes a clip with its own edges, hook and description", async () => {
+  const w = world({ startNow: T0 + 130_000, filler: true, speech: [] });
+  let asked = 0;
+  const events: LiveEvent[] = [];
+  const h = await live.followLive({
+    url: "u",
+    ai: true,
+    minutes: 6,
+    outDir: "/clips",
+    aiEverySec: 120,
+    onEvent: (e) => events.push(e),
+    deps: {
+      ...w.deps,
+      pickAI: async (_title, segs, duration, count, clipSec) => {
+        asked++;
+        assert.ok(segs.length > 0 && segs[0].start >= 0 && segs[segs.length - 1].end <= duration + 1, "times are seconds since the follow started");
+        assert.equal(count, 2);
+        assert.equal(clipSec, 30);
+        // The same moment twice (windows overlap): the second one must not make a second clip.
+        const m = { start: 40, end: 75, hook: "The wildest hook", description: "A description", score: 9 };
+        return { moments: [m], candidates: [m] };
+      },
+    },
+  });
+  await h.done;
+  assert.ok(asked >= 2, `asked ${asked}`);
+  assert.ok(events.some((e) => e.type === "ai" && /1 strong moment/.test(e.message)));
+  assert.equal(w.jobs.length, 1);
+  const { job } = w.jobs[0];
+  assert.equal(job.title, "The wildest hook");
+  assert.equal(job.description, "A description");
+  const dur = Date.parse(job.end as string) - Date.parse(job.start as string);
+  assert.equal(dur, 35_000);
+  const inbox = await watch.getInbox({ watchId: "live:abc123" });
+  assert.match(inbox[inbox.length - 1].note!, /AI pick/);
+});
+
+test("--title overrides the header; style plain makes a vertical plain clip", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: T0 + 150_000, words: ["Breaking", "news", "tonight."] }] });
+  const h = await live.followLive({ url: "u", phrases: ["breaking news"], title: "Fixed", style: "plain", minutes: 4, outDir: "/clips", deps: w.deps });
+  await h.done;
+  assert.equal(w.jobs[0].job.title, "Fixed");
+  assert.equal(w.jobs[0].job.style, "plain");
+  assert.equal(w.jobs[0].job.vertical, true);
+});
+
+test("a cut that fails with 'end is in the future' is retried", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: T0 + 150_000, words: ["Breaking", "news", "tonight."] }] });
+  let calls = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 4,
+    outDir: "/clips",
+    deps: {
+      ...w.deps,
+      cutClip: async (job) => {
+        calls++;
+        return calls < 3 ? { ok: false, job, error: "end is in the future. Wait until it has aired, then retry.", elapsedMs: 1 } : { ok: true, job, path: "/clips/ok.mp4", elapsedMs: 1 };
+      },
+    },
+  });
+  await h.done;
+  assert.equal(calls, 3);
+  assert.deepEqual(h.status().clips, ["/clips/ok.mp4"]);
+});
+
+test("a failed clip becomes a warning, not a crash", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: T0 + 150_000, words: ["Breaking", "news", "tonight."] }] });
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 4,
+    outDir: "/clips",
+    deps: { ...w.deps, cutClip: async (job) => ({ ok: false, job, error: "boom", elapsedMs: 1 }) },
+  });
+  await h.done;
+  assert.equal(h.status().clips.length, 0);
+  assert.ok(h.status().warnings.some((x) => /boom/.test(x)));
+});
+
+test("start-up checks: needs a phrase or ai, whisper, a live stream; one follow per stream", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [] });
+  await assert.rejects(live.followLive({ url: "u", deps: w.deps }), /at least one phrase/);
+  await assert.rejects(live.followLive({ url: "u", phrases: ["x"], deps: { ...w.deps, whisperReady: () => false } }), /clipsfarm setup/);
+  await assert.rejects(live.followLive({ url: "u", phrases: ["x"], deps: { ...w.deps, getInfo: async () => ({ ...w.info, is_live: false, live_status: "not_live" }) as RawInfo } }), /isn't live/);
+  await assert.rejects(live.followLive({ url: "u", phrases: ["x"], minutes: 1000, deps: w.deps }), /minutes must be/);
+  await assert.rejects(live.followLive({ url: "u", ai: true, deps: { ...w.deps, hasClaude: async () => false } }), /Claude Code CLI/);
+  const h = await live.followLive({ url: "u", phrases: ["x"], ai: true, minutes: 1, deps: { ...w.deps, hasClaude: async () => false } });
+  assert.ok(h.status().warnings.some((x) => /AI spotting is off/.test(x)), "says once that the CLI is missing and carries on");
+  await assert.rejects(live.followLive({ url: "u", phrases: ["y"], deps: w.deps }), /Already following/);
+  await h.stop();
+  assert.equal(h.status().state, "stopped");
+  assert.equal(live.listFollows().find((f) => f.id === h.id)?.state, "stopped");
+});
+
+test("transcribeLiveWindow and formatLiveLines give offsets back from the live edge", async () => {
+  const w = world({ startNow: T0 + 400_000, speech: [{ at: T0 + 380_000, words: ["Hello", "there."] }, { at: T0 + 340_000, words: ["Earlier", "line", "here."] }] });
+  const r = await live.transcribeLiveWindow("u", 90, w.deps as LiveDeps);
+  assert.equal(r.audioOnly, true);
+  assert.equal(r.wallClock, true);
+  assert.ok(r.seconds >= 90);
+  const lines = live.formatLiveLines(r).split("\n");
+  assert.match(lines[0], /^Live edge \(2026-12-06T18:06:30/);
+  assert.ok(lines.some((l) => /^\[-0:50\] Earlier line here\.$/.test(l)), lines.join("|"));
+  assert.ok(lines.some((l) => /^\[-0:10\] Hello there\.$/.test(l)), lines.join("|"));
+  await assert.rejects(live.transcribeLiveWindow("u", 60, { ...(w.deps as LiveDeps), whisperReady: () => false }), /clipsfarm setup/);
+});
+
+test("addInboxClip accumulates clips on one item and moves it to the newest end", async () => {
+  await watch.addInboxClip({ watchId: "live:zzz", videoId: "zzz", url: "u", title: "T", foundAt: "2026-12-06T00:00:00Z" }, "/a.mp4", "first");
+  await watch.addInboxClip({ watchId: "live:other", videoId: "other", url: "u", title: "O", foundAt: "2026-12-06T00:00:00Z" }, "/o.mp4", "x");
+  await watch.addInboxClip({ watchId: "live:zzz", videoId: "zzz", url: "u", title: "T", foundAt: "2026-12-06T00:01:00Z" }, "/b.mp4", "second");
+  const all = await watch.getInbox();
+  assert.equal(all[all.length - 1].videoId, "zzz");
+  const item = all.filter((i) => i.videoId === "zzz");
+  assert.equal(item.length, 1);
+  assert.deepEqual(item[0].clips, ["/a.mp4", "/b.mp4"]);
+  assert.equal(item[0].note, "first\nsecond");
+  assert.equal(item[0].foundAt, "2026-12-06T00:00:00Z", "the first sighting time is kept");
+});

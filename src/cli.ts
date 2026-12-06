@@ -21,6 +21,12 @@ Usage:
   clipsfarm mcp [--out dir]                     Start the MCP server (stdio)
   clipsfarm setup                               Download the whisper model for live-stream captions
 
+Live streams, clipped as they happen (needs whisper.cpp, see setup):
+  clipsfarm live <url> --when "phrase" [--when "another"] [--ai] [--for 60m] [--before 20] [--after 10]
+      [--title "hook text"] [--plain] [--max-clips 20] [--cooldown 90] [--out dir]
+      Listens to a stream that is live now and cuts a clip each time a phrase is said (--when may be repeated or hold
+      comma-separated phrases). --ai also clips strong moments the AI picker finds. Ctrl+C finishes clips already triggered.
+
 Watches (find new videos on a schedule and auto-clip them):
   clipsfarm watch add "<category>" --every 6h [--max-age 72h] [--min-views 1000]
       [--clips 2] [--seconds 45] [--videos 3] [--picker auto|ai|heatmap|transcript]
@@ -43,7 +49,7 @@ Negative times on regular videos count back from the end.
 Env: CLIPSFARM_CONCURRENCY (default min(6, cpus)), CLIPSFARM_MAX_CLIP_SEC (default 600)
 Legacy CLIPSWARM_* environment names and the clipswarm command remain supported.`;
 
-const BOOLEAN_FLAGS = new Set(["--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview"]);
+const BOOLEAN_FLAGS = new Set(["--ai", "--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview"]);
 
 function parseArgs(argv: string[]) {
   const pos: string[] = [];
@@ -53,9 +59,10 @@ function parseArgs(argv: string[]) {
     if (a.startsWith("--")) {
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--") && !BOOLEAN_FLAGS.has(a)) {
-        // --fix may be repeated: keep every value, joined with ";".
+        // --fix may be repeated: keep every value, joined with ";". --when too, joined with a newline.
         const prev = flags[a.slice(2)];
-        flags[a.slice(2)] = a === "--fix" && typeof prev === "string" ? `${prev};${argv[++i]}` : argv[++i];
+        flags[a.slice(2)] =
+          (a === "--fix" || a === "--when") && typeof prev === "string" ? `${prev}${a === "--fix" ? ";" : "\n"}${argv[++i]}` : argv[++i];
       }
       else flags[a.slice(2)] = true;
     } else pos.push(a);
@@ -109,6 +116,9 @@ async function main() {
 
     case "setup":
       return setup();
+
+    case "live":
+      return (await import("./live.js")).liveCommand(pos, flags, outDir);
 
     case "watch":
       return watchCmd(pos, flags);

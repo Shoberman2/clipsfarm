@@ -503,10 +503,24 @@ export async function runDue(force = false): Promise<RunReport[]> {
   return reports;
 }
 
-async function notify(message: string) {
+export async function notify(message: string) {
   if (process.platform !== "darwin" || configEnv("CLIPSFARM_NO_NOTIFY")) return;
   const esc = message.replace(/["\\]/g, "\\$&");
   await exec("osascript", ["-e", `display notification "${esc}" with title "clipsfarm"`]).catch(() => {});
+}
+
+/**
+ * Adds a clip to the inbox item for this (watchId, videoId), creating the item
+ * first when it isn't there, and moves it to the newest end. Live follows use
+ * it: one item per followed stream, with every clip it cut.
+ */
+export async function addInboxClip(base: Omit<InboxItem, "status" | "clips" | "note">, clip: string, note: string): Promise<void> {
+  await update((s) => {
+    const idx = s.inbox.findIndex((i) => i.watchId === base.watchId && i.videoId === base.videoId);
+    const [cur] = idx >= 0 ? s.inbox.splice(idx, 1) : [];
+    const notes = [cur?.note, note].filter(Boolean).join("\n").split("\n").slice(-30).join("\n");
+    s.inbox.push({ ...base, ...cur, status: "clipped", clips: [...(cur?.clips ?? []), clip], note: notes });
+  });
 }
 
 // ---------- scheduling ----------
