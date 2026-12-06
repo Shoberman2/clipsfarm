@@ -237,3 +237,26 @@ test("dropNonSpeech: a tag followed only by punctuation leaves nothing behind", 
   // The two tag tokens are gone whole; a token that never had a tag is left as it was.
   assert.deepEqual(out.map((x) => x.text), ["Thanks", "Next", "..."]);
 });
+
+test("applyCorrections: a replacement of several words stays several caption words", () => {
+  const w: Word[] = [
+    { text: "one,", start: 0, end: 1 },
+    { text: "(boosters", start: 1, end: 2 },
+    { text: "and", start: 2, end: 2.5 },
+    { text: "engines.", start: 2.5, end: 4 },
+    { text: "And", start: 4, end: 5 },
+  ];
+  const r = applyCorrections(w, [{ from: "boosters and engines", to: "boosters and ignition" }]);
+  assert.deepEqual(r.words.map((x) => x.text), ["one,", "(boosters", "and", "ignition.", "And"]);
+  // The three words share 1..4 s by length (8, 3 and 8 letters), in order, with no gaps.
+  const [b, a, i] = r.words.slice(1, 4);
+  assert.equal(b.start, 1);
+  assert.ok(Math.abs(b.end - (1 + (3 * 8) / 19)) < 1e-9);
+  assert.equal(a.start, b.end);
+  assert.equal(i.start, a.end);
+  assert.equal(i.end, 4);
+  assert.deepEqual(r.fixes, [{ from: "boosters and engines", to: "boosters and ignition", count: 1, auto: false }]);
+  // One word in, two words out, with the possessive kept on the last.
+  const p = applyCorrections([{ text: "Skytime's", start: 0, end: 1 }], [{ from: "skytime", to: "sky crane" }]);
+  assert.deepEqual(p.words.map((x) => x.text), ["sky", "crane's"]);
+});

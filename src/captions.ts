@@ -201,9 +201,11 @@ export function parseFixes(value: string | undefined): { from: string; to: strin
 
 /**
  * Case-insensitive whole-word replacements that ignore surrounding
- * punctuation. `from` may be several words; they collapse into one caption
- * word spanning the first word's start to the last word's end. Trailing
- * punctuation and a possessive 's on the matched text stay on the replacement.
+ * punctuation. `from` may be several words: the replacement spans the first
+ * word's start to the last word's end. A `to` of one word gives one caption
+ * word; a `to` of several words gives that many, sharing the time by length.
+ * Trailing punctuation and a possessive 's on the matched text stay on the
+ * (last word of the) replacement.
  */
 export function applyCorrections(words: Word[], corrections: Correction[] | undefined): { words: FixedWord[]; fixes: CaptionFix[] } {
   let cur: FixedWord[] = words.map((w) => ({ ...w }));
@@ -239,11 +241,21 @@ export function applyCorrections(words: Word[], corrections: Correction[] | unde
       }
       const first = parts(slice[0].text);
       const last = parts(slice[slice.length - 1].text);
-      out.push({
-        start: slice[0].start,
-        end: slice[slice.length - 1].end,
-        text: `${first.lead}${to}${keepPoss}${last.trail}`,
-        locked: true,
+      // A replacement of several words ("boosters and ignition") stays several caption words, sharing the
+      // time of what they replace by length: one long token would not fit the frame.
+      const pieces = to.split(/\s+/);
+      const [t0, t1] = [slice[0].start, slice[slice.length - 1].end];
+      const total = pieces.reduce((n, x) => n + x.length, 0);
+      let done = 0;
+      pieces.forEach((piece, k) => {
+        const start = t0 + ((t1 - t0) * done) / total;
+        done += piece.length;
+        out.push({
+          start,
+          end: t0 + ((t1 - t0) * done) / total,
+          text: `${k === 0 ? first.lead : ""}${piece}${k === pieces.length - 1 ? `${keepPoss}${last.trail}` : ""}`,
+          locked: true,
+        });
       });
       counts.set(c, (counts.get(c) ?? 0) + 1);
       i += tokens.length;
