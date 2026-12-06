@@ -1076,11 +1076,14 @@ test("stop() with a clip waiting and reads that hang: the follow ends at the dra
   let triggered = false;
   let stopAt = 0;
   let stopped: Promise<void> | undefined;
-  const limits: number[] = [];
+  let waitingAtStop = -1;
+  const reads: { startedAt: number; limit?: number }[] = [];
   let h!: Awaited<ReturnType<typeof live.followLive>>;
   h = await live.followLive({
     url: "u",
     phrases: ["breaking news"],
+    // 40 s after the phrase: its end has not aired when stop() is called, so the clip is genuinely waiting.
+    after: 40,
     minutes: 60,
     outDir: "/clips",
     onEvent: (e) => void (triggered ||= e.type === "trigger"),
@@ -1089,9 +1092,12 @@ test("stop() with a clip waiting and reads that hang: the follow ends at the dra
       fetchPlaylist: async (url, signal) => {
         if (!triggered) return w.deps.fetchPlaylist!(url);
         const at = w.clock();
-        signal!.addEventListener("abort", () => limits.push(w.clock() - at), { once: true });
+        const read: { startedAt: number; limit?: number } = { startedAt: at };
+        reads.push(read);
+        signal!.addEventListener("abort", () => (read.limit = w.clock() - at), { once: true });
         if (!stopped) {
           stopAt = at;
+          waitingAtStop = w.jobs.length;
           stopped = h.stop();
         }
         return new Promise<HlsSegment[]>(() => {});
@@ -1101,10 +1107,17 @@ test("stop() with a clip waiting and reads that hang: the follow ends at the dra
   await guarded(h.done, 5000, "the follow");
   await stopped;
   assert.equal(h.status().reason, "stopped");
+  assert.equal(waitingAtStop, 0, "no clip had been cut when stop() was called: it was still waiting");
   const took = w.clock() - stopAt;
   assert.ok(took <= 90_000 + 1000, `took ${took / 1000}s of fake time after the stop; the bound is 90 s (DRAIN_MAX_MS) plus 1 s`);
+  const limits = reads.map((r) => r.limit ?? Infinity);
   assert.ok(limits.slice(1).every((l) => l <= 30_000), `limits ${limits}`);
-  assert.ok(limits.some((l) => l < 30_000), "a read near the deadline got less than its normal limit");
+  // Each read in the drain gets at most the time left until the deadline (and at least a second).
+  for (const r of reads.slice(1)) {
+    const left = Math.max(1000, 90_000 - (r.startedAt - stopAt));
+    assert.ok((r.limit ?? Infinity) <= left, `a read started ${(r.startedAt - stopAt) / 1000}s into the drain had a limit of ${r.limit}, more than the ${left} left`);
+  }
+  assert.ok(limits.some((l) => l < 30_000), `a read near the deadline got less than its normal limit (limits ${limits})`);
   assert.equal(w.jobs.length, 1, "the waiting clip was flushed");
 });
 
@@ -1142,9 +1155,32 @@ test("a metadata lookup that times out during a stall leaves one warning, and th
   await guarded(h.done, 5000, "the follow");
   const st = h.status();
   assert.equal(lookups, 1);
-  assert.equal(st.warnings.filter((x) => x === "Could not check whether the stream is still live: The metadata lookup timed out after 90 s").length, 1, st.warnings.join(" | "));
+  assert.equal(st.warnings.filter((x) => /^Could not check whether the stream is still live: The metadata lookup timed out after (30|31|32|33|34|35) s$/.test(x)).length, 1, st.warnings.join(" | "));
   assert.equal(st.reason, "time is up", "the stream was still live");
   assert.equal(w.jobs.length, 1, "it kept listening and heard the phrase");
+});
+
+test("a metadata lookup that never returns does not delay the end of a frozen stream past 60 s of stall", async () => {
+  const stallFrom = T0 + 200_000;
+  const w = world({ startNow: T0 + 130_000, stall: { from: stallFrom, to: Infinity }, speech: [] });
+  (w.info as { id: string }).id = "stall-lookup-hangs";
+  let lookups = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["x"],
+    minutes: 60,
+    pollSec: 5,
+    outDir: "/clips",
+    deps: { ...w.deps, peekInfo: () => (lookups++, new Promise<RawInfo>(() => {})) },
+  });
+  await guarded(h.done, 5000, "the follow");
+  const st = h.status();
+  assert.equal(st.reason, "the stream ended");
+  assert.equal(lookups, 1, "one lookup; at 60 s of stall the stream is over without another");
+  assert.equal(st.warnings.filter((x) => x.startsWith("Could not check whether the stream is still live:")).length, 1, st.warnings.join(" | "));
+  // The stall starts at the last new segment, at or before stallFrom; it ends at 60 s, found at the next poll (5 s), plus the 1 s allowance.
+  const bound = stallFrom + 60_000 + 5000 + 1000;
+  assert.ok(w.clock() <= bound, `ended ${(w.clock() - stallFrom) / 1000}s after the stall began; the bound is 66 s (before the cap: about 125 s)`);
 });
 
 test("a stall whose lookups fail: one warning per stall, and the stream is over when the stall reaches 60 s, not after a second lookup", async () => {

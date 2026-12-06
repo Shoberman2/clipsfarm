@@ -1114,10 +1114,12 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
           else {
             // Look at the stream's metadata without replacing the cached copy, which the cutter reads. A stall
             // that has lasted long enough ends the stream whatever the metadata says, so it is not asked.
+            // The lookup gets at most the time left until the stall reaches STALL_END_MS (at least a second), so a lookup
+            // that hangs cannot push the end of a frozen stream past that rule.
             const fresh =
               still >= STALL_END_MS
                 ? undefined
-                : await bounded((signal) => deps.peekInfo(opts.url, signal), PEEK_LIMIT_MS, "The metadata lookup").catch((e) => {
+                : await bounded((signal) => deps.peekInfo(opts.url, signal), Math.max(1000, Math.min(PEEK_LIMIT_MS, STALL_END_MS - still)), "The metadata lookup").catch((e) => {
                     if (e instanceof Interrupted) throw e;
                     if (!stallWarned) {
                       stallWarned = true;
