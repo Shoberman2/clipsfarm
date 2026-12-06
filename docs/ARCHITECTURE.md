@@ -239,7 +239,7 @@ When `info.is_live` is set, `createClip` hands off to `createLiveClip` (`src/cor
 - **Claude Code plugin.** `.claude-plugin/marketplace.json` points to `plugins/clipsfarm/`. Its `plugin.json` starts the server with `npx -y clipsfarm mcp --out ./clips` and bundles its own copy of the `clipper` agent.
   - The two `clipper.md` files differ only in tool names (`mcp__clipsfarm__*` versus `mcp__plugin_clipsfarm_clipsfarm__*`). Keep their prompts in sync.
 - **`server.json`** is the MCP registry entry (`io.github.Shoberman2/clipsfarm`, stdio).
-- **Versions.** `0.2.0` appears in `package.json`, `server.json`, `plugin.json` and the `McpServer` constructor (`src/mcp.ts:17`). Bump all four together.
+- **Versions.** `0.3.0` appears in `package.json`, `server.json`, `plugin.json` and the `McpServer` constructor (`src/mcp.ts:17`). Bump all four together.
 
 ## Known limitations
 

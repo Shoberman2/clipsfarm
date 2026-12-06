@@ -76,7 +76,7 @@ const time = z
   );
 
 export async function startMcpServer(defaultOutDir: string) {
-  const server = new McpServer({ name: "clipsfarm", version: "0.2.0" });
+  const server = new McpServer({ name: "clipsfarm", version: "0.3.0" });
 
   server.registerTool(
     "get_video_info",

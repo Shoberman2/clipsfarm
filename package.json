@@ -1,6 +1,6 @@
 {
   "name": "clipsfarm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Parallel YouTube & livestream clipping for AI agents: viral 9:16 shorts with hook headers and word-by-word captions. MCP server + CLI.",
   "main": "dist/core.js",
   "scripts": {

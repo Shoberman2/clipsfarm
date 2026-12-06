@@ -23,7 +23,7 @@ Usage:
   clipsfarm review [--port N] [--no-open]       Keep or kill clips on a local page; clipsfarm learns your taste
   clipsfarm taste [sync]                        What you keep and kill, posted view counts; sync reads the counts now
   clipsfarm mcp [--out dir]                     Start the MCP server (stdio)
-  clipsfarm setup                               Download the whisper model for live-stream captions
+  clipsfarm setup                               Check yt-dlp and ffmpeg, fetch what is missing, download the caption model
 
 Live streams, clipped as they happen (needs whisper.cpp, see setup):
   clipsfarm live <url> --when "phrase" [--when "another"] [--ai] [--for 60m] [--before 20] [--after 10]
