@@ -620,6 +620,64 @@ test("start-up checks: needs a phrase or ai, whisper, a live stream; one follow 
   assert.equal(live.listFollows().find((f) => f.id === h.id)?.state, "stopped");
 });
 
+test("two starts for the same stream at the same moment: one wins, the other is told it is already followed", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [] });
+  (w.info as { id: string }).id = "dup-race";
+  const slowClaude = async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    return true;
+  };
+  const start = () => live.followLive({ url: "u", phrases: ["x"], ai: true, minutes: 1, outDir: "/clips", deps: { ...w.deps, hasClaude: slowClaude } });
+  const [a, b] = await Promise.allSettled([start(), start()]);
+  const won = [a, b].filter((r) => r.status === "fulfilled");
+  const lost = [a, b].filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  assert.match(String(lost[0].reason), /Already following/);
+  assert.equal(live.listFollows().filter((f) => f.videoId === "dup-race" && f.state !== "stopped").length, 1);
+  await (won[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof live.followLive>>>).value.stop();
+  // A failed start-up gives its reservation back.
+  await assert.rejects(live.followLive({ url: "u", ai: true, deps: { ...w.deps, hasClaude: async () => false } }), /Claude Code CLI/);
+  const again = await live.followLive({ url: "u", phrases: ["x"], minutes: 1, outDir: "/clips", deps: w.deps });
+  await again.stop();
+});
+
+test("stop() waits for an AI look that is still running, and nothing it returns plans a clip", async () => {
+  const w = world({ startNow: T0 + 130_000, filler: true, speech: [] });
+  (w.info as { id: string }).id = "slow-ai";
+  let settled = false;
+  let stopCalled = false;
+  let stopped: Promise<void> | undefined;
+  const events: LiveEvent[] = [];
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    ai: true,
+    minutes: 30,
+    outDir: "/clips",
+    aiEverySec: 120,
+    onEvent: (e) => events.push(e),
+    deps: {
+      ...w.deps,
+      pickAI: async () => {
+        stopCalled = true;
+        stopped = h.stop();
+        await new Promise((r) => setTimeout(r, 40));
+        settled = true;
+        const m = { start: 40, end: 75, hook: "Late", description: "d", score: 9 };
+        return { moments: [m], candidates: [m] };
+      },
+    },
+  });
+  await h.done;
+  await stopped;
+  assert.ok(stopCalled, "the picker was asked");
+  assert.equal(settled, true, "stop() returned only after the picker call settled");
+  assert.equal(w.jobs.length, 0, "a pick that arrives while stopping makes no clip");
+  assert.ok(!events.some((e) => e.type === "ai" || e.type === "trigger"));
+  assert.equal(h.status().state, "stopped");
+});
+
 test("transcribeLiveWindow and formatLiveLines give offsets back from the live edge", async () => {
   const w = world({ startNow: T0 + 400_000, speech: [{ at: T0 + 380_000, words: ["Hello", "there."] }, { at: T0 + 340_000, words: ["Earlier", "line", "here."] }] });
   const r = await live.transcribeLiveWindow("u", 90, w.deps as LiveDeps);

@@ -658,6 +658,8 @@ export interface FollowHandle {
 }
 
 const follows = new Map<string, FollowHandle>();
+/** Ids being set up right now: reserved before the first `await` after the stream is known, so two starts cannot both pass. */
+const starting = new Set<string>();
 
 export const listFollows = (): FollowStatus[] => [...follows.values()].map((f) => f.status());
 export const getFollow = (id: string): FollowHandle | undefined => follows.get(id);
@@ -705,8 +707,10 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
   liveCheck(info);
   let fmt = pickListenFormat(info);
   const videoId = info.id;
+  const id = `live-${videoId}`;
   const existing = [...follows.values()].find((f) => f.status().videoId === videoId && f.status().state !== "stopped");
-  if (existing) throw new Error(`Already following this stream (id ${existing.id}). Stop it first with stop_follow.`);
+  if (existing || starting.has(id)) throw new Error(`Already following this stream (id ${existing?.id ?? id}). Stop it first with stop_follow.`);
+  starting.add(id);
 
   const warnings: string[] = [];
   const warn = (message: string) => {
@@ -714,13 +718,17 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
     warnings.push(message);
     emit({ type: "warning", at: deps.now(), message });
   };
-  if (ai && !(await deps.hasClaude())) {
-    if (!phrases.length) throw new Error("AI spotting needs the Claude Code CLI (`claude`) on PATH, and it wasn't found. Give phrases instead, or install it.");
-    ai = false;
-    warn("The Claude Code CLI (`claude`) wasn't found, so AI spotting is off; listening for phrases only.");
+  try {
+    if (ai && !(await deps.hasClaude())) {
+      if (!phrases.length) throw new Error("AI spotting needs the Claude Code CLI (`claude`) on PATH, and it wasn't found. Give phrases instead, or install it.");
+      ai = false;
+      warn("The Claude Code CLI (`claude`) wasn't found, so AI spotting is off; listening for phrases only.");
+    }
+  } catch (e) {
+    starting.delete(id);
+    throw e;
   }
 
-  const id = `live-${videoId}`;
   const startedAtMs = deps.now();
   const deadline = startedAtMs + minutes * 60_000;
   const clock = new SegmentClock(deps.now);
@@ -743,6 +751,7 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
   let wake: (() => void) | undefined;
   let nextAiAt = startedAtMs + aiEverySec * 1000;
   let aiBusy = false;
+  let aiRun: Promise<void> | undefined;
   let aiFailures = 0;
   const aiMoments: Moment[] = [];
   let lastHeardEventAt = startedAtMs;
@@ -943,6 +952,8 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       if (words.length < 40) return;
       const segs = linesToSegments(groupLines(words), originMs);
       const picks = await deps.pickAI(info.title, segs, (newest.end - originMs) / 1000, 2, 30);
+      // Stopping: whatever the picker says now must not plan anything.
+      if (phase !== "listening") return;
       aiFailures = 0;
       const usable = picks.moments.filter((m) => originMs! + m.end * 1000 <= newest.end - AI_EDGE_MS);
       aiMoments.push(...usable);
@@ -1015,7 +1026,10 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
           }
           if (ai && !aiBusy && deps.now() >= nextAiAt && originMs !== undefined) {
             nextAiAt = deps.now() + aiEverySec * 1000;
-            void askAI();
+            const run = askAI().finally(() => {
+              if (aiRun === run) aiRun = undefined;
+            });
+            aiRun = run;
           }
           if (deps.now() - lastHeardEventAt >= 60_000) {
             lastHeardEventAt = deps.now();
@@ -1055,6 +1069,12 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       await deps.sleep(wait, ac.signal);
       wake = undefined;
     }
+    // An AI look still running is waited for (up to the drain limit) so stop() never returns while it runs.
+    for (const waitStart = deps.now(); aiRun && deps.now() - waitStart < DRAIN_MAX_MS; ) {
+      const ac = new AbortController();
+      await Promise.race([aiRun, deps.sleep(1000, ac.signal)]);
+      ac.abort();
+    }
     await Promise.all([...inflight]);
     phase = "stopped";
     emit({ type: "stopped", at: deps.now(), message: `Stopped: ${stopReason}.`, reason: stopReason ?? "stopped" });
@@ -1079,6 +1099,7 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
     done,
   };
   follows.set(id, handle);
+  starting.delete(id);
   for (const [k, f] of follows) if (follows.size > 20 && f.status().state === "stopped") follows.delete(k);
   return handle;
 }
