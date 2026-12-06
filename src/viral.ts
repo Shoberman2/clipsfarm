@@ -17,6 +17,7 @@ import { exec, hasCommand, withRetry, ytdlp, type Word } from "./core.js";
 import { mediaInfo } from "./tools.js";
 import { configEnv } from "./env.js";
 import { dropNonSpeech } from "./captions.js";
+import { analyzeClip, cropFilter, focusPlan, planCrop, type CropPlan, type Focus } from "./stack.js";
 
 export { dropNonSpeech };
 
@@ -31,6 +32,21 @@ export interface ViralOptions {
   accent?: string;
   /** Seconds to drop from the start of the source (e.g. a live clip's keyframe lead-in). */
   trimStart?: number;
+  /**
+   * "fit" (default): the whole frame centred on the canvas. "stack": the whole frame on top and a
+   * close-up of the speaker below it (widescreen sources only; falls back to "fit" with a warning).
+   */
+  layout?: "fit" | "stack";
+  /** Stack only: aim the close-up by hand and skip face detection. */
+  focus?: Focus;
+}
+
+/** What `renderViral` did besides writing the file. */
+export interface RenderOutcome {
+  /** The layout that was actually used. */
+  layout: "fit" | "stack";
+  /** Non-fatal problems, e.g. why a requested stack layout fell back to fit. */
+  warnings: string[];
 }
 
 const W = 1080;
@@ -324,8 +340,47 @@ export function computeLayout(width: number, height: number, headerH: number, ca
   return { fgW, fgH, videoX, videoTop, headerY, captionY };
 }
 
+// ---------- stack layout ----------
+
+const STACK_TOP = 100;
+const STACK_SEAM_GAP = 6;
+const STACK_BOTTOM = 60;
+/** Sources narrower than this (width / height) are too tall for a useful second panel. */
+export const STACK_MIN_ASPECT = 1.3;
+const STACK_MIN_CLOSEUP_H = 400;
+
+export interface StackLayout {
+  /** Full-frame panel: always 1080 wide, the whole source scaled. */
+  fgW: number;
+  fgH: number;
+  videoTop: number;
+  headerY: number;
+  /** Close-up panel under the full frame, down to the bottom margin. */
+  closeW: number;
+  closeH: number;
+  closeTop: number;
+  /** Top of the caption strip, centred on the gap between the two panels. */
+  captionY: number;
+}
+
+/**
+ * Places the stacked panels: top margin, header, full frame (1080 wide), a 6 px
+ * gap, then the close-up down to the bottom margin. Undefined when the source is
+ * taller than about 4:3 or the close-up would be too short to be useful.
+ */
+export function computeStackLayout(width: number, height: number, headerH: number, captionH: number): StackLayout | undefined {
+  if (width / height < STACK_MIN_ASPECT) return undefined;
+  const fgH = even((W * height) / width);
+  const videoTop = even(STACK_TOP + (headerH ? headerH + 24 : 0));
+  const closeTop = videoTop + fgH + STACK_SEAM_GAP;
+  const closeH = Math.floor((H - STACK_BOTTOM - closeTop) / 2) * 2;
+  if (closeH < STACK_MIN_CLOSEUP_H) return undefined;
+  const seam = videoTop + fgH + STACK_SEAM_GAP / 2;
+  return { fgW: W, fgH, videoTop, headerY: STACK_TOP, closeW: W, closeH, closeTop, captionY: Math.round(seam - captionH / 2) };
+}
+
 /** Composites a plain clip into the viral 9:16 format. */
-export async function renderViral(src: string, dest: string, words: Word[] | undefined, opts: ViralOptions): Promise<void> {
+export async function renderViral(src: string, dest: string, words: Word[] | undefined, opts: ViralOptions): Promise<RenderOutcome> {
   const probed = await probe(src);
   const { width, height, hasAudio } = probed;
   const trim = Math.max(0, opts.trimStart ?? 0);
@@ -342,9 +397,55 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       frames.length ? CAPTION_H : 0,
     );
 
+    const warnings: string[] = [];
+    let stack: { layout: StackLayout; plan: CropPlan } | undefined;
+    if (opts.layout === "stack") {
+      const layout = computeStackLayout(width, height, header?.height ?? 0, frames.length ? CAPTION_H : 0);
+      if (!layout)
+        warnings.push(
+          `layout "stack" needs a widescreen video (at least about 4:3); this one is ${width}x${height}, so the normal layout was used.`,
+        );
+      else {
+        const panelAspect = layout.closeW / layout.closeH;
+        let plan: CropPlan | undefined;
+        if (opts.focus) plan = focusPlan(opts.focus, duration, width, height, panelAspect);
+        else {
+          try {
+            const found = await analyzeClip(src, trim, width, height);
+            plan = planCrop({ dets: found.dets, cuts: found.cuts, duration, srcW: width, srcH: height, panelAspect });
+            if (!plan) warnings.push('layout "stack": no face found in this clip, so the normal layout was used. Pass focus ("left", "center", "right" or {x, y}) to aim the close-up by hand.');
+          } catch (e) {
+            warnings.push(`layout "stack": face detection failed (${(e as Error).message}), so the normal layout was used.`);
+          }
+        }
+        if (plan) stack = { layout, plan };
+      }
+    }
+
     const inputs: string[] = [...(trim > 0.01 ? ["-ss", trim.toFixed(3)] : []), "-i", src];
     const filters: string[] = [];
-    if (opts.background === "blur") {
+    if (stack) {
+      const { layout: sl, plan } = stack;
+      const closeUp = `${cropFilter(plan)},scale=${sl.closeW}:${sl.closeH}:flags=lanczos,setsar=1[close]`;
+      if (opts.background === "blur") {
+        filters.push(
+          `[0:v]fps=${FPS},split=3[a][b][c]`,
+          `[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=12,scale=${W}:${H},eq=brightness=-0.2[bg]`,
+          `[b]scale=${sl.fgW}:${sl.fgH}[fg]`,
+          `[bg][fg]overlay=0:${sl.videoTop}[base]`,
+          `[c]${closeUp}`,
+          `[base][close]overlay=0:${sl.closeTop},setsar=1[v0]`,
+        );
+      } else {
+        const color = /^#?[0-9a-f]{6}$/i.test(opts.background ?? "") ? opts.background!.replace("#", "") : "000000";
+        filters.push(
+          `[0:v]fps=${FPS},split=2[a][c]`,
+          `[a]scale=${sl.fgW}:${sl.fgH},setsar=1,pad=${W}:${H}:0:${sl.videoTop}:color=0x${color}[base]`,
+          `[c]${closeUp}`,
+          `[base][close]overlay=0:${sl.closeTop},setsar=1[v0]`,
+        );
+      }
+    } else if (opts.background === "blur") {
       filters.push(
         `[0:v]fps=${FPS},split=2[a][b]`,
         `[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=12,scale=${W}:${H},eq=brightness=-0.2[bg]`,
@@ -361,7 +462,7 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
     if (header) {
       await writeFile(path.join(tmp, "header.png"), header.png);
       inputs.push("-loop", "1", "-i", path.join(tmp, "header.png"));
-      filters.push(`[${last}][${n}:v]overlay=0:${headerY}:shortest=1[v${n}]`);
+      filters.push(`[${last}][${n}:v]overlay=0:${stack ? stack.layout.headerY : headerY}:shortest=1[v${n}]`);
       last = `v${n++}`;
     }
 
@@ -380,7 +481,7 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       list.push("file blank.png", `duration ${Math.max(0.1, duration - t).toFixed(3)}`, "file blank.png");
       await writeFile(path.join(tmp, "captions.txt"), list.join("\n"));
       inputs.push("-f", "concat", "-safe", "0", "-i", path.join(tmp, "captions.txt"));
-      filters.push(`[${n}:v]format=rgba[cap]`, `[${last}][cap]overlay=0:${captionY}:eof_action=pass[v${n}]`);
+      filters.push(`[${n}:v]format=rgba[cap]`, `[${last}][cap]overlay=0:${stack ? stack.layout.captionY : captionY}:eof_action=pass[v${n}]`);
       last = `v${n++}`;
     }
 
@@ -397,6 +498,7 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       `${dest}.part.mp4`,
     ]);
     await rename(`${dest}.part.mp4`, dest);
+    return { layout: stack ? "stack" : "fit", warnings };
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

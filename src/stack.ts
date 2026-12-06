@@ -1,0 +1,359 @@
+/**
+ * The "stack" layout: the whole source frame on top, a close-up of the
+ * speaker below it. This file turns face detections into a crop plan (where
+ * the close-up looks, and when it moves) and into ffmpeg crop expressions.
+ * Everything except `analyzeClip` is pure and tested offline.
+ *
+ * The close-up never replaces the full frame, so nothing on screen is hidden:
+ * `layout: "stack"` only fills the empty space of a widescreen clip.
+ */
+import { decodeGrayFrames, detectFaces, DETECT_FPS, loadFaceCascade, type GrayImage } from "./face.js";
+
+export type Focus = "left" | "center" | "right" | { x: number; y: number };
+
+/** One face in one sampled frame, in source-video pixels. `motion` is how much the mouth area changed since the previous sample. */
+export interface FaceDet {
+  t: number;
+  x: number;
+  y: number;
+  size: number;
+  score: number;
+  motion?: number;
+}
+
+export interface CropInterval {
+  from: number;
+  to: number;
+  x: number;
+  y: number;
+}
+
+export interface CropPlan {
+  w: number;
+  h: number;
+  /** Contiguous from 0 to the clip duration; the crop jumps at each boundary. */
+  intervals: CropInterval[];
+}
+
+export interface PlanInput {
+  dets: FaceDet[];
+  /** Hard cut times in seconds. */
+  cuts: number[];
+  duration: number;
+  srcW: number;
+  srcH: number;
+  /** Width / height of the close-up panel. */
+  panelAspect: number;
+  /** Seconds between sampled frames. Default 1 / DETECT_FPS. */
+  sampleDt?: number;
+}
+
+// Tuned on NASA footage (see docs): the values the brief asked for unless noted.
+export const FACE_FILL = 0.4; // the face is about this fraction of the panel height
+export const FACE_CENTRE_Y = 0.42; // the face centre sits this far down the panel (a little above the middle)
+export const MIN_CROP = 0.4; // crop height limits, as a fraction of the source height
+export const COMPARABLE = 2; // tracks within this factor of the best weight are candidates for "who is speaking"
+export const MOTION_WINDOW = 1.5; // seconds
+export const MOTION_RATIO = 1.3;
+export const MIN_MOTION = 0.25; // gray levels; below this a mouth is treated as still
+export const HOLD = 2; // seconds a speaker choice is kept
+export const MAX_INTERVALS = 60;
+const MIN_CUT_GAP = 0.5;
+
+const even = (n: number) => Math.round(n / 2) * 2;
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+
+export function median(values: number[]): number {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+// ---------- shots ----------
+
+/** Shot boundaries: [0, ...usable cuts, duration]. Cuts too close to an edge or to each other are ignored. */
+export function shotBounds(cuts: number[], duration: number): number[] {
+  const bounds = [0];
+  for (const c of [...cuts].sort((a, b) => a - b))
+    if (c - bounds[bounds.length - 1] >= MIN_CUT_GAP && duration - c >= MIN_CUT_GAP) bounds.push(c);
+  bounds.push(duration);
+  return bounds;
+}
+
+// ---------- tracks ----------
+
+export interface Track {
+  dets: FaceDet[];
+  weight: number;
+}
+
+/**
+ * Groups one shot's detections into per-person tracks by position: a face
+ * joins the nearest track whose last face is less than half a face width away.
+ * A track's weight is frames seen x median face area. Tracks seen in too few
+ * frames (usually false hits) are dropped.
+ */
+export function buildTracks(dets: FaceDet[], shotFrames: number): Track[] {
+  const tracks: FaceDet[][] = [];
+  const byTime = new Map<number, FaceDet[]>();
+  for (const d of dets) byTime.set(d.t, [...(byTime.get(d.t) ?? []), d]);
+  for (const t of [...byTime.keys()].sort((a, b) => a - b)) {
+    const used = new Set<FaceDet[]>();
+    for (const d of byTime.get(t)!.sort((a, b) => b.score - a.score)) {
+      let best: FaceDet[] | undefined;
+      let bestDist = Infinity;
+      for (const tr of tracks) {
+        const last = tr[tr.length - 1];
+        const dist = Math.hypot(last.x - d.x, last.y - d.y);
+        if (!used.has(tr) && d.t - last.t <= 1 && dist < 0.5 * Math.max(d.size, last.size) && dist < bestDist) {
+          best = tr;
+          bestDist = dist;
+        }
+      }
+      if (best) {
+        best.push(d);
+        used.add(best);
+      } else {
+        const tr = [d];
+        tracks.push(tr);
+        used.add(tr);
+      }
+    }
+  }
+  const minFrames = clamp(Math.round(shotFrames * 0.2), 1, 3);
+  return tracks
+    .filter((tr) => tr.length >= minFrames)
+    .map((tr) => ({ dets: tr, weight: tr.length * median(tr.map((d) => d.size)) ** 2 }))
+    .sort((a, b) => b.weight - a.weight);
+}
+
+const trackCentre = (tr: Track) => ({ x: median(tr.dets.map((d) => d.x)), y: median(tr.dets.map((d) => d.y)) });
+
+/** Mean mouth motion of a track in a window centred on time `t`; 0 when there is no measurement. */
+function windowMotion(tr: Track, t: number): number {
+  const vals = tr.dets.filter((d) => d.motion !== undefined && Math.abs(d.t - t) <= MOTION_WINDOW / 2).map((d) => d.motion!);
+  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+}
+
+export interface Segment {
+  from: number;
+  to: number;
+  track: Track;
+}
+
+/**
+ * Splits a shot into speaker turns. One track (or one clearly dominant track)
+ * gives a single segment. With several comparable tracks the one whose mouth
+ * area moves clearly more (ratio > 1.3 over a 1.5 s window) takes over, but
+ * never within 2 s of the last change (or of the end of the shot), so the close-up does not flicker.
+ */
+export function speakerSegments(tracks: Track[], from: number, to: number, dt: number): Segment[] {
+  if (!tracks.length) return [];
+  const best = tracks[0].weight;
+  const candidates = tracks.filter((t) => t.weight * COMPARABLE >= best);
+  if (candidates.length < 2) return [{ from, to, track: tracks[0] }];
+
+  const segs: Segment[] = [];
+  let cur = candidates[0];
+  let segStart = from;
+  let lastSwitch = from;
+  for (let t = from + dt; t < to; t += dt) {
+    const m = candidates.map((c) => windowMotion(c, t));
+    const bi = m.indexOf(Math.max(...m));
+    const next = candidates[bi];
+    const curM = m[candidates.indexOf(cur)];
+    if (next !== cur && t - lastSwitch >= HOLD && to - t >= HOLD && m[bi] >= MIN_MOTION && m[bi] > MOTION_RATIO * curM) {
+      segs.push({ from: segStart, to: t, track: cur });
+      cur = next;
+      segStart = t;
+      lastSwitch = t;
+    }
+  }
+  segs.push({ from: segStart, to, track: cur });
+  return segs;
+}
+
+// ---------- crop plan ----------
+
+/** Crop height for a given panel aspect: the face fills 40% of the panel, within 40%..100% of the source height. */
+export function cropSize(faceHeight: number, srcW: number, srcH: number, panelAspect: number, heightFraction?: number) {
+  let h = heightFraction !== undefined ? srcH * heightFraction : faceHeight / FACE_FILL;
+  h = clamp(h, srcH * MIN_CROP, srcH);
+  let w = h * panelAspect;
+  if (w > srcW) {
+    w = srcW;
+    h = w / panelAspect;
+  }
+  return { w: Math.max(2, Math.floor(w / 2) * 2), h: Math.max(2, Math.floor(h / 2) * 2) };
+}
+
+/** Top-left of a crop that puts the point (cx, cy) at the face position of the panel, kept inside the frame. */
+export function cropOrigin(cx: number, cy: number, w: number, h: number, srcW: number, srcH: number, faceAtY = FACE_CENTRE_Y) {
+  const x = clamp(Math.round((cx - w / 2) / 2) * 2, 0, Math.floor((srcW - w) / 2) * 2);
+  const y = clamp(Math.round((cy - faceAtY * h) / 2) * 2, 0, Math.floor((srcH - h) / 2) * 2);
+  return { x, y };
+}
+
+/** Joins intervals with the same crop position, then merges the shortest ones until at most `max` remain. */
+export function simplifyIntervals(intervals: CropInterval[], max = MAX_INTERVALS): CropInterval[] {
+  const out: CropInterval[] = [];
+  for (const iv of intervals) {
+    const prev = out[out.length - 1];
+    if (prev && prev.x === iv.x && prev.y === iv.y) prev.to = iv.to;
+    else out.push({ ...iv });
+  }
+  while (out.length > max) {
+    let k = 0;
+    for (let i = 1; i < out.length; i++) if (out[i].to - out[i].from < out[k].to - out[k].from) k = i;
+    // Absorb the shortest into its longer neighbour, which keeps its own position.
+    const left = out[k - 1];
+    const right = out[k + 1];
+    const intoLeft = left && (!right || left.to - left.from >= right.to - right.from);
+    if (intoLeft) left.to = out[k].to;
+    else right.from = out[k].from;
+    out.splice(k, 1);
+  }
+  return out;
+}
+
+/** Turns detections into a crop plan, or undefined when no usable face was found anywhere. */
+export function planCrop(input: PlanInput): CropPlan | undefined {
+  const { srcW, srcH, duration, panelAspect } = input;
+  const dt = input.sampleDt ?? 1 / DETECT_FPS;
+  const bounds = shotBounds(input.cuts, duration);
+
+  interface Raw { from: number; to: number; cx?: number; cy?: number }
+  const raws: Raw[] = [];
+  const faceSizes: number[] = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const [from, to] = [bounds[i], bounds[i + 1]];
+    const last = i === bounds.length - 2;
+    const inShot = input.dets.filter((d) => d.t >= from && (last ? d.t <= to : d.t < to));
+    const tracks = buildTracks(inShot, Math.max(1, Math.round((to - from) / dt)));
+    const segs = speakerSegments(tracks, from, to, dt);
+    if (!segs.length) raws.push({ from, to });
+    for (const s of segs) {
+      const c = trackCentre(s.track);
+      raws.push({ from: s.from, to: s.to, cx: c.x, cy: c.y });
+      faceSizes.push(...s.track.dets.filter((d) => d.t >= s.from && d.t < s.to + dt).map((d) => d.size));
+    }
+  }
+  if (!faceSizes.length) return undefined;
+
+  const { w, h } = cropSize(median(faceSizes), srcW, srcH, panelAspect);
+  let prev = cropOrigin(srcW / 2, srcH / 2, w, h, srcW, srcH, 0.5);
+  const intervals: CropInterval[] = raws.map((r) => {
+    if (r.cx !== undefined && r.cy !== undefined) prev = cropOrigin(r.cx, r.cy, w, h, srcW, srcH);
+    return { from: r.from, to: r.to, x: prev.x, y: prev.y };
+  });
+  return { w, h, intervals: simplifyIntervals(intervals) };
+}
+
+/** The crop plan for a manual `focus`: one fixed crop for the whole clip. */
+export function focusPlan(focus: Focus, duration: number, srcW: number, srcH: number, panelAspect: number): CropPlan {
+  const { w, h } = cropSize(0, srcW, srcH, panelAspect, 0.55);
+  let origin: { x: number; y: number };
+  if (typeof focus === "string") {
+    // The face is assumed at 25 / 50 / 75% of the width and 40% of the height.
+    const fx = focus === "left" ? 0.25 : focus === "right" ? 0.75 : 0.5;
+    origin = cropOrigin(fx * srcW, 0.4 * srcH, w, h, srcW, srcH);
+  } else {
+    // An explicit point is the centre of the crop.
+    origin = cropOrigin(focus.x * srcW, focus.y * srcH, w, h, srcW, srcH, 0.5);
+  }
+  return { w, h, intervals: [{ from: 0, to: duration, ...origin }] };
+}
+
+/** Checks a focus value (from JSON or the CLI). Returns it typed, or throws a message for the user. */
+export function parseFocus(value: unknown): Focus | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value === "left" || value === "center" || value === "right") return value;
+  if (typeof value === "string") {
+    const m = value.match(/^\s*([0-9.]+)\s*,\s*([0-9.]+)\s*$/);
+    if (m) return parseFocus({ x: Number(m[1]), y: Number(m[2]) });
+  } else if (typeof value === "object") {
+    const { x, y } = value as { x?: unknown; y?: unknown };
+    if (typeof x === "number" && typeof y === "number" && x >= 0 && x <= 1 && y >= 0 && y <= 1) return { x, y };
+  }
+  throw new Error('focus must be "left", "center", "right" or {x, y} with x and y between 0 and 1.');
+}
+
+// ---------- ffmpeg expressions ----------
+
+const num = (n: number) => String(Math.round(n * 1000) / 1000);
+
+/**
+ * `if(lt(t,T1),V1,if(lt(t,T2),V2,...Vn))` for one coordinate. The caller quotes
+ * it ('...') inside the filtergraph so the commas are not read as filter separators.
+ */
+export function cropExpression(intervals: CropInterval[], axis: "x" | "y"): string {
+  const values = intervals.map((iv) => iv[axis]);
+  let expr = String(values[values.length - 1]);
+  for (let i = intervals.length - 2; i >= 0; i--) expr = `if(lt(t,${num(intervals[i].to)}),${values[i]},${expr})`;
+  return expr;
+}
+
+/** The ffmpeg `crop` filter for a plan. */
+export function cropFilter(plan: CropPlan): string {
+  return `crop=${plan.w}:${plan.h}:'${cropExpression(plan.intervals, "x")}':'${cropExpression(plan.intervals, "y")}'`;
+}
+
+// ---------- analysing a real clip ----------
+
+/**
+ * How much the pixels in a box changed between two gray frames: the mean
+ * absolute difference after the best small shift (up to `reach` pixels each way),
+ * so a head or camera drifting a few pixels does not count as a moving mouth.
+ */
+export function boxMotion(a: GrayImage, b: GrayImage, x0: number, y0: number, x1: number, y1: number, reach = 4): number {
+  const xa = Math.max(0, Math.floor(x0));
+  const xb = Math.min(a.width, Math.ceil(x1));
+  const ya = Math.max(0, Math.floor(y0));
+  const yb = Math.min(a.height, Math.ceil(y1));
+  let best = Infinity;
+  for (let dy = -reach; dy <= reach; dy++)
+    for (let dx = -reach; dx <= reach; dx++) {
+      let sum = 0;
+      let n = 0;
+      for (let y = Math.max(ya, -dy); y < Math.min(yb, b.height - dy); y++)
+        for (let x = Math.max(xa, -dx); x < Math.min(xb, b.width - dx); x++) {
+          sum += Math.abs(a.pixels[y * a.width + x] - b.pixels[(y + dy) * b.width + x + dx]);
+          n++;
+        }
+      if (n) best = Math.min(best, sum / n);
+    }
+  return Number.isFinite(best) ? best : 0;
+}
+
+export interface ClipAnalysis {
+  dets: FaceDet[];
+  cuts: number[];
+  frames: number;
+}
+
+/**
+ * Decodes the clip at 5 frames per second, finds faces in every frame and
+ * measures mouth-area motion for each. Coordinates are scaled to source pixels.
+ * Slow (ffmpeg and the detector): the caller runs it inside the shared limiter.
+ */
+export async function analyzeClip(src: string, trim: number, srcW: number, srcH: number): Promise<ClipAnalysis> {
+  const cascade = loadFaceCascade();
+  const dets: FaceDet[] = [];
+  let prev: GrayImage | undefined;
+  let frames = 0;
+  const { cuts } = await decodeGrayFrames(src, trim, srcW, srcH, (img, i) => {
+    frames = i + 1;
+    const t = i / DETECT_FPS;
+    const k = srcW / img.width;
+    for (const f of detectFaces(img, cascade)) {
+      // The lower half of the face box holds the mouth; the middle 70% avoids cheeks and background.
+      const motion = prev ? boxMotion(img, prev, f.x - 0.35 * f.size, f.y, f.x + 0.35 * f.size, f.y + 0.5 * f.size) : undefined;
+      dets.push({ t, x: f.x * k, y: f.y * k, size: f.size * k, score: f.score, motion });
+    }
+    prev = img;
+  });
+  // A sample right after a hard cut compares two different shots: its motion means nothing.
+  for (const d of dets) if (d.motion !== undefined && cuts.some((c) => c > d.t - 1 / DETECT_FPS && c <= d.t)) d.motion = undefined;
+  return { dets, cuts, frames };
+}

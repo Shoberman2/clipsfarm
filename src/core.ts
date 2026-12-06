@@ -8,6 +8,7 @@ import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix }
 import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
 import { ffmpegLocation, hasTool, healYtdlp, isToolName, resolveTool } from "./tools.js";
+import { parseFocus, type Focus } from "./stack.js";
 
 export interface ClipJob {
   url: string;
@@ -50,6 +51,13 @@ export interface ClipJob {
   corrections?: { from: string; to: string }[];
   /** Viral only: automatically fix names the captions misheard, using the video's title, channel and description. Default true. */
   autoFix?: boolean;
+  /**
+   * Viral only: "fit" (default) shows the whole frame centred. "stack" shows the whole frame on top
+   * and a close-up of the speaker below it; widescreen videos only, otherwise "fit" is used with a warning.
+   */
+  layout?: "fit" | "stack";
+  /** Viral + stack only: aim the close-up by hand and skip face detection: "left" | "center" | "right" or {x, y} as fractions 0..1 of the frame. */
+  focus?: Focus;
   /** Write a small `<name>.jpg` strip of 4 frames next to the clip for a quick visual check. Default true. */
   preview?: boolean;
 }
@@ -756,6 +764,8 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
   const t0 = Date.now();
   let tmp: string | undefined;
   try {
+    // Fail before downloading anything if the focus value is malformed.
+    const focus = parseFocus(job.focus);
     tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-src-"));
     const base = await cutClip({ ...job, style: "plain", vertical: false, label: "src", description: undefined }, tmp);
     if (!base.ok) return { ...base, job, elapsedMs: Date.now() - t0 };
@@ -803,15 +813,18 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
     const name = slug(job.label ?? `${(base.videoTitle ?? "clip").slice(0, 40)}-${at}`);
     const dest = path.resolve(outDir, `${name}_viral.mp4`);
     await mkdir(outDir, { recursive: true });
-    await limiter.run(() =>
+    const rendered = await limiter.run(() =>
       renderViral(base.path!, dest, words, {
         title: job.title ?? base.videoTitle,
         captions: job.captions,
         background: job.background,
         accent: job.accent,
         trimStart: lead,
+        layout: job.layout,
+        focus,
       }),
     );
+    warnings.push(...rendered.warnings);
     const { size } = await stat(dest);
     const live = base.live?.from
       ? { ...base.live, from: new Date(Date.parse(base.live.from) + lead * 1000).toISOString() }

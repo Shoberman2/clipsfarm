@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClips, formatTime, hasCommand, getTranscript, getVideoInfo, searchTranscript, type ClipJob } from "./core.js";
 import { parseFixes } from "./captions.js";
+import { parseFocus } from "./stack.js";
 import { startMcpServer } from "./mcp.js";
 
 const HELP = `clipsfarm — parallel YouTube clipping for humans and AI agents
@@ -12,6 +13,7 @@ Usage:
   clipsfarm clip <url> <start> <end> [--label name] [--out dir]
       [--viral] [--title "hook text"] [--no-captions] [--accent "#FFE600"] [--background "#000000"|blur]
       [--fix "from=to"]... [--no-autofix] [--no-preview] [--vertical] [--precise]
+      [--layout fit|stack] [--focus left|center|right|x,y]
   clipsfarm batch <jobs.json> [--out dir]       Run many clips concurrently
   clipsfarm info <url>                          Title, duration, chapters
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
@@ -28,7 +30,10 @@ Watches (find new videos on a schedule and auto-clip them):
   clipsfarm watch daemon                          Or keep a foreground loop running
 
 jobs.json: [{ "url": "...", "start": "1:23", "end": "1:58", "label": "hook", "vertical": true }, ...]
-  (viral jobs also take "corrections": [{"from": "invidious", "to": "NVIDIA's"}], "autoFix": false, "preview": false)
+  (viral jobs also take "corrections": [{"from": "invidious", "to": "NVIDIA's"}], "autoFix": false, "preview": false,
+   "layout": "stack", "focus": "left" | {"x": 0.3, "y": 0.4})
+--layout stack (viral, widescreen videos): the whole frame on top, a close-up of the speaker below it. The close-up finds
+faces by itself; --focus left|center|right|x,y (fractions 0..1 of the frame) aims it by hand instead.
 --fix "open ai=OpenAI" fixes a caption word (repeat the flag, or separate pairs with ";"). Captions are also auto-corrected
 from the video's title and description unless --no-autofix. Each clip gets a <name>.jpg preview strip unless --no-preview.
 
@@ -58,6 +63,11 @@ function parseArgs(argv: string[]) {
   return { pos, flags };
 }
 
+function layoutFlag(v: string | undefined): "fit" | "stack" | undefined {
+  if (v === undefined || v === "fit" || v === "stack") return v;
+  throw new Error('--layout must be "fit" or "stack"');
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const { pos, flags } = parseArgs(rest);
@@ -85,6 +95,8 @@ async function main() {
         corrections: parseFixes(str("fix")),
         autoFix: flags["no-autofix"] ? false : undefined,
         preview: flags["no-preview"] ? false : undefined,
+        layout: layoutFlag(str("layout")),
+        focus: parseFocus(str("focus")),
       };
       return report(await createClips([job], outDir), outDir);
     }
