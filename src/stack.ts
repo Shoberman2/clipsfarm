@@ -70,8 +70,8 @@ export const CENTRE_AFTER = 1; // a shot with no face this long (seconds) centre
 export const SMALL_PASS_FPS = 1.25;
 /** ... but never fewer than this many frames, so a short clip still gets a fair look. */
 const MIN_SMALL_BUDGET = 12;
-/** In the second pass every STRIDE-th sampled frame is looked at (2.5 fps). */
-const SMALL_STRIDE = 2;
+/** The second pass looks at every 2nd sampled frame (2.5 fps) at most. */
+const SMALL_MIN_STRIDE = 2;
 
 const even = (n: number) => Math.round(n / 2) * 2;
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
@@ -349,7 +349,11 @@ function detsInShot(dets: FaceDet[], from: number, to: number, last: boolean): F
   return dets.filter((d) => d.t >= from && (last ? d.t <= to : d.t < to));
 }
 
-/** The frame ranges (at 5 fps, thinned to every 2nd frame and to the per-second budget) of the shots where no face track exists yet. */
+/**
+ * The frame ranges the second pass looks at: the shots where no face track exists yet, every
+ * 2nd sampled frame, or sparser when that would be more than about 1.25 frames per second of
+ * clip (the pass costs about 0.13 s per frame on a laptop).
+ */
 export function facelessRanges(dets: FaceDet[], cuts: number[], duration: number, dt = 1 / DETECT_FPS): FrameRange[] {
   const bounds = shotBounds(cuts, duration);
   const ranges: FrameRange[] = [];
@@ -359,14 +363,12 @@ export function facelessRanges(dets: FaceDet[], cuts: number[], duration: number
     if (buildTracks(detsInShot(dets, from, to, last), Math.max(1, Math.round((to - from) / dt))).length) continue;
     const first = Math.max(0, Math.ceil(from / dt - 1e-6));
     const end = last ? Math.floor(to / dt + 1e-6) + 1 : Math.ceil(to / dt - 1e-6);
-    // Stay on even frame numbers so every shot is sampled on the same grid.
-    ranges.push({ from: first + (first % SMALL_STRIDE), to: end, stride: SMALL_STRIDE });
+    if (end > first) ranges.push({ from: first, to: end, stride: 1 });
   }
-  // Over budget: thin every range by the same factor.
-  const count = ranges.reduce((n, r) => n + Math.max(0, Math.ceil((r.to - r.from) / r.stride)), 0);
+  const frames = ranges.reduce((n, r) => n + (r.to - r.from), 0);
   const budget = Math.max(MIN_SMALL_BUDGET, Math.ceil(duration * SMALL_PASS_FPS));
-  const factor = count > budget ? Math.ceil(count / budget) : 1;
-  return ranges.map((r) => ({ ...r, stride: r.stride * factor })).filter((r) => r.to > r.from);
+  const stride = Math.max(SMALL_MIN_STRIDE, Math.ceil(frames / budget));
+  return ranges.map((r) => ({ ...r, stride }));
 }
 
 export interface ClipAnalysis {
@@ -406,10 +408,15 @@ export async function analyzeClip(src: string, trim: number, srcW: number, srcH:
   let smallFrames = 0;
   if (ranges.length) {
     const k = srcW / SMALL_DETECT_WIDTH;
-    await decodeSelectedFrames(src, trim, srcW, srcH, ranges, SMALL_DETECT_WIDTH, (img, n) => {
-      smallFrames++;
-      for (const f of detectSmallFaces(img, cascade)) dets.push({ t: n / DETECT_FPS, x: f.x * k, y: f.y * k, size: f.size * k, score: f.score, small: true });
-    });
+    try {
+      await decodeSelectedFrames(src, trim, srcW, srcH, ranges, SMALL_DETECT_WIDTH, (img, n) => {
+        smallFrames++;
+        for (const f of detectSmallFaces(img, cascade)) dets.push({ t: n / DETECT_FPS, x: f.x * k, y: f.y * k, size: f.size * k, score: f.score, small: true });
+      });
+    } catch (e) {
+      // The extra pass is a bonus: what the normal pass found is still good.
+      console.error(`clipsfarm: small-face pass skipped (${(e as Error).message})`);
+    }
   }
   return { dets, cuts, frames, smallFrames };
 }

@@ -314,18 +314,18 @@ test("planCrop: small faces found in the wide shots aim the close-up at them", (
   assert.ok(p.intervals[1].x + p.w / 2 < 900, `close-up centre ${p.intervals[1].x + p.w / 2}`);
 });
 
-test("facelessRanges: only shots without a face track, on even frames, within the budget", () => {
+test("facelessRanges: only shots without a face track, every 2nd frame, thinner when over the budget", () => {
   // Shots 0-10 and 14-20 have a face; 10-14 has none.
   const dets = [...face(640, 300, 0, 10), ...face(640, 300, 14, 20)];
   assert.deepEqual(facelessRanges(dets, [10, 14], 20), [{ from: 50, to: 70, stride: 2 }]);
-  // A shot starting at 5.4 s (frame 27) starts on the next even frame.
-  assert.deepEqual(facelessRanges([...face(640, 300, 0, 5.4), ...face(640, 300, 8, 20)], [5.4, 8], 20), [{ from: 28, to: 40, stride: 2 }]);
-  for (const x of facelessRanges([], [3, 7], 12)) assert.equal(x.from % 2, 0);
+  // Shots are cut on frame numbers of the 5 fps grid: 5.4 s is frame 27.
+  assert.deepEqual(facelessRanges([...face(640, 300, 0, 5.4), ...face(640, 300, 8, 20)], [5.4, 8], 20), [{ from: 27, to: 40, stride: 2 }]);
   // No cuts and no face at all: one range over the whole clip.
   assert.deepEqual(facelessRanges([], [], 4), [{ from: 0, to: 21, stride: 2 }]);
-  // A clip that is faceless all the way is thinned to about 1.25 frames per second.
+  assert.deepEqual(facelessRanges(face(640, 300, 0, 4), [], 4), []);
+  // A clip that is faceless all the way is thinned to about 1.25 frames per second (every 4th frame of the 5 fps grid).
+  const looked = (r: { from: number; to: number; stride: number }[]) => r.reduce((m, x) => m + Math.ceil((x.to - x.from) / x.stride), 0);
   const long = facelessRanges([], [], 60);
-  const n = long.reduce((m, x) => m + Math.ceil((x.to - x.from) / x.stride), 0);
-  assert.ok(n <= 60 * 1.25 + 1, `${n} frames`);
-  assert.ok(n >= 60 * 1.25 * 0.5, `${n} frames`);
+  assert.ok(looked(long) <= 60 * 1.25 + 1 && looked(long) >= 60 * 1.25 * 0.7, `${looked(long)} frames`);
+  assert.ok([4, 5].includes(facelessRanges([], [], 600)[0].stride));
 });

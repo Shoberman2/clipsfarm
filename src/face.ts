@@ -279,8 +279,7 @@ export async function decodeGrayFrames(
 /**
  * ffmpeg arguments for the second pass: only the given frames of the 5 fps
  * sequence `decodeArgs` produces (frame n is at n / 5 seconds), as gray frames
- * `width` wide. Frames come out in ascending index order, so the k-th frame
- * read is `indices[k]`. `ranges` are [from, to) frame index runs taking every
+ * `width` wide. Frames come out in ascending order (see `rangeIndices`). `ranges` are [from, to) frame index runs taking every
  * `stride`-th frame.
  */
 export function decodeFramesArgs(src: string, trim: number, srcW: number, srcH: number, ranges: FrameRange[], width: number): string[] {
