@@ -88,6 +88,11 @@ Each `clipper` agent reads its video's transcript, picks self-contained moments,
 | `background` | `"#000000"` | Colour behind the video (or `"blur"`) |
 | `captions` | `true` | Word-by-word captions, 1–3 words at a time, current word highlighted |
 | `accent` | `"#FFE600"` | Highlight colour |
+| `layout` | `"fit"` | `"stack"` adds a close-up of the speaker under the full frame (see [Stack layout](#stack-layout-the-full-frame-plus-a-close-up-of-the-speaker)) |
+| `focus` | automatic | Stack only: aim the close-up by hand with `"left"`, `"center"`, `"right"` or `{x, y}` |
+| `corrections` | none | Spelling fixes for the burned-in captions, e.g. `[{"from": "invidious", "to": "NVIDIA's"}]` |
+| `autoFix` | `true` | Correct names in the captions from the video's title, channel and description |
+| `preview` | `true` | Write a `<name>.jpg` strip of 4 frames next to the clip |
 | `description` | none | Post text to paste when uploading (any style). Saved next to the clip as `<name>.txt`, followed by a credit line to the source video that clipsfarm builds from its metadata. Scheduled watches write one for every AI-picked clip |
 
 **The full frame is always shown.** clipsfarm never crops or zooms, because what matters in a video (a spreadsheet, a chart, a second speaker) can be anywhere in the frame. The layout follows the source:
@@ -99,6 +104,40 @@ Each `clipper` agent reads its video's transcript, picks self-contained moments,
 | Square / 4:3 / anything else | Scaled as large as fits, nothing cut off |
 
 Captions come from YouTube's auto-captions (exact per-word timing) for regular videos, and from local whisper.cpp for live streams or videos without captions. If neither is available, the clip still renders and the result includes a `warnings` entry explaining why.
+
+### Stack layout: the full frame plus a close-up of the speaker
+
+A normal viral clip from a widescreen video fills about a third of the phone screen and leaves the rest black. The `stack` layout uses that space for a second panel: a close-up of whoever is talking. The whole frame is still shown in full on top, so charts, screens and second speakers are never hidden. Captions sit on the seam between the two panels.
+
+```bash
+clipsfarm clip https://youtu.be/75-H-i9ctkE 6 14.4 --viral --layout stack \
+  --title "Astronauts celebrate July 4th from 250 miles up"
+```
+
+The close-up finds faces by itself. When a shot has several people it follows the one whose mouth moves most, and it re-aims at every camera cut. If the automatic choice is wrong, aim it by hand, which skips face detection:
+
+```bash
+clipsfarm clip <url> 6 14.4 --viral --layout stack --focus left        # left | center | right
+clipsfarm clip <url> 6 14.4 --viral --layout stack --focus 0.3,0.4     # x,y as fractions of the frame
+```
+
+In a batch file or over MCP: `"layout": "stack"`, and optionally `"focus": "left"` or `"focus": { "x": 0.3, "y": 0.4 }`.
+
+Use it for talking heads, interviews and podcasts. Leave it off for screen recordings, charts and gameplay. When stack does not fit (the video is vertical or square, or no face was found and no `focus` was given), the clip is rendered with the normal layout and `warnings` says why. Face detection runs on your machine with a small built-in detector ([pico](https://github.com/nenadmarkus/pico), MIT licence), so nothing is uploaded and nothing needs installing.
+
+### Captions that spell names right
+
+Auto-captions get names wrong, and a misspelled name burned into a video is the fastest way to look careless. clipsfarm cleans the caption words before it draws them:
+
+1. **Sound tags are removed**: `[snorts]`, `[laughter]`, `[music]`, `(applause)`, `♪`, `>>` and the like.
+2. **Your corrections** replace words: `--fix "open ai=OpenAI"` on the command line (repeat the flag, or separate pairs with `;`), or `corrections` in a job. Matching ignores case and punctuation, and `from` may be several words.
+3. **Names are fixed automatically** from the video's title, channel, chapters, tags and the start of its description. YouTube wrote "invidious" where the speaker said "NVIDIA's"; with a title like "How NVIDIA's Jensen Huang…" the caption reads NVIDIA'S. It is conservative on purpose: it only touches words that sound like one of those names, never common English words ("apply" stays "apply" next to "Apple"), and it skips ties. Turn it off with `--no-autofix` or `autoFix: false`.
+
+Only the burned-in captions change. `get_transcript` and `search_transcript` still return YouTube's text exactly as it is. Every replacement is reported in the result as `captionFixes` (`from`, `to`, `count`, `auto`), so a wrong fix is easy to spot and undo. When whisper makes the captions, the same names are given to it as a hint.
+
+### A preview of every clip
+
+Each clip gets `<name>.jpg` next to it: a strip of 4 frames from across the clip (about 90 KB). Check it before posting: is the header whole, are the names right, is the close-up on the right person? Over MCP, `create_clips` and `get_clips` return the strip as an image after the usual JSON, so the agent that made the clip can look at its own work and re-render what is wrong. Skip the file with `--no-preview` or `preview: false`; keep the file but leave the images out of MCP responses with `previews: false`.
 
 ## Live streams
 
@@ -130,8 +169,9 @@ Or just ask your agent: *"Watch for new AI agent news videos every 12 hours and 
 **How it picks moments**, best first:
 
 1. **AI.** If the [Claude Code](https://claude.com/claude-code) CLI is installed, Claude reads the transcript looking for entertaining moments (humor, conflict, surprise, a story with a payoff, raw emotion, or something new to learn that a viewer would repeat), scores each candidate from 1 to 10, cuts it to open on the hook and end on the payoff, and writes a short header hook that names the subject and stakes without giving away the twist (e.g. *"Netflix at $67, but this model says $127"*). Only moments scoring 7 or more are clipped; if nothing in a video clears that bar, it goes to the inbox as `dismissed` with the best score in its note, rather than being clipped anyway. This runs on your own Claude account.
-2. **Most replayed.** YouTube's replay peaks, on videos old enough to have them (usually several days).
-3. **Transcript heuristic.** Free and offline: it scores stretches for laughter and applause, emotional and story words, banter, questions, numbers, strong claims and energy, and marks down lecture-style explanations.
+2. **What viewers flagged.** Comments with timestamps, bursts of live chat and the most-replayed parts (see [What viewers already flagged](#what-viewers-already-flagged)). The AI picker is shown these too, and judges them by the same rules as any other moment.
+3. **Most replayed.** YouTube's replay peaks, on videos old enough to have them (usually several days).
+4. **Transcript heuristic.** Free and offline: it scores stretches for laughter and applause, emotional and story words, banter, questions, numbers, strong claims and energy, and marks down lecture-style explanations.
 
 If YouTube's captions are missing or rate-limited, the watcher downloads just the audio and transcribes it with whisper.cpp. Anything it can't clip lands in the inbox as `needs_agent` for your agent to handle.
 
@@ -142,12 +182,38 @@ If YouTube's captions are missing or rate-limited, the watcher downloads just th
 | `--min-views` | none | Skip small videos |
 | `--videos` | `3` | New videos per run |
 | `--clips` / `--seconds` | `2` / `45` | Clips per video, target length |
-| `--picker` | `auto` | `ai`, `heatmap` or `transcript` to force one |
+| `--picker` | `auto` | `ai`, `audience`, `heatmap` or `transcript` to force one |
 | `--live` | off | Also list streams that are live right now in the inbox |
 | `--no-auto` | off | Only collect videos; don't clip |
 | `--out` | `~/clipsfarm/<id>` | Where clips go |
 
 State lives in `~/.clipsfarm/` (`CLIPSFARM_HOME` to move it; `CLIPSWARM_HOME` remains accepted). Each video is only processed once. On Linux, `watch install` prints a crontab line, and `clipsfarm watch daemon` runs a foreground loop anywhere.
+
+Every clip a watch makes records why it was picked. Each inbox item carries a `picks` list (hook, score, reason and what viewers flagged there), in the same order as its `clips`.
+
+## What viewers already flagged
+
+Viewers mark the best moments for free. They comment with timestamps ("12:34 this part killed me"), they flood the chat at the good parts of a live stream, and YouTube tracks which parts get replayed most. clipsfarm collects all three and shows the evidence next to each moment:
+
+```bash
+clipsfarm signals "https://www.youtube.com/watch?v=9wq3VHsL_bE"
+```
+
+```
+Strongest: 1:05:30 (★0.87), 1:15:00 (★0.76), 1:10:50 (★0.70)
+[1:05:30-1:08:55] ★0.87 chat+replays: chat ran at 10.6x its usual rate; one of the most replayed parts
+[1:10:50-1:11:33] ★0.70 chat+replays: chat ran at 3x its usual rate; one of the most replayed parts
+...
+Sources: 0 comments fetched, 0 with timestamps; chat 10871 messages; most-replayed curve yes
+```
+
+That is a past NASA launch broadcast. The first line says the chat ran at ten times its usual rate there, and the same stretch is among the most replayed. Each line is `[start-end] ★strength sources: evidence`. Strength runs from 0 to 1, and a moment two sources agree on always outranks a moment with one. At most 12 are returned, in time order.
+
+- **Comments.** The top 300 comments (`--comments N` to change that). Comments with four or more timestamps are chapter lists and are ignored. Mentions within 12 seconds of each other count as one moment, and a comment weighs more the more likes it has. Videos with comments turned off add nothing here.
+- **Live chat.** For videos that were live streams, up to 4 hours long. A 10-second stretch is a burst when it has at least 8 messages and at least 3 times the usual number.
+- **Most replayed.** YouTube's replay curve, when the video has one.
+
+These are leads, not verdicts: read the transcript at that spot before cutting. Agents get the same lines from the `get_audience_signals` tool. In watches, `--picker audience` clips the strongest signals directly with no AI.
 
 ## How it works
 
@@ -167,7 +233,8 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 | `get_video_info` | Title, channel, duration, chapters, `liveStatus` |
 | `get_transcript` | Timestamped transcript as compact `[m:ss] text` lines, optionally windowed with `from`/`to` |
 | `search_transcript` | Where a phrase is said, as padded time windows ready to clip |
-| `create_clips` | Cuts many clips in parallel across any number of videos, live or not. Options: `style`, `title`, `captions`, `accent`, `background`, `label`, `vertical`, `maxHeight`, `precise` |
+| `get_audience_signals` | Where viewers pointed: timestamped comments, live-chat bursts and most-replayed parts, each with its evidence |
+| `create_clips` | Cuts many clips in parallel across any number of videos, live or not. Options: `style`, `title`, `captions`, `accent`, `background`, `layout`, `focus`, `corrections`, `autoFix`, `description`, `label`, `vertical`, `maxHeight`, `precise`. Returns a preview strip of each clip as an image |
 | `get_clips` | Collects results from a batch still rendering. `create_clips` returns after ~40s with a `jobId` so MCP clients' ~60s timeouts never kill long batches |
 | `create_watch`, `list_watches`, `delete_watch`, `run_watch` | Manage scheduled YouTube topic searches and optional automatic clipping |
 | `get_inbox`, `update_inbox_item`, `watch_scheduler` | Review videos that need an agent and manage the opt-in background scheduler |
@@ -177,11 +244,14 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 ```bash
 clipsfarm clip <url> 13:53 14:28 --viral --title "His best advice in 30 seconds"
 clipsfarm clip <live-url> -60 now --viral --title "This just happened live"
+clipsfarm clip <url> 13:53 14:28 --viral --layout stack           # full frame on top, speaker close-up below
+clipsfarm clip <url> 13:53 14:28 --viral --fix "jenson=Jensen"    # fix a name in the captions
 clipsfarm clip <url> 1:23 1:58 --label raw-cut                    # plain clip
 clipsfarm batch jobs.json --out clips                             # many jobs at once, writes clips/manifest.json
 clipsfarm search <url> stay hungry
 clipsfarm transcript <url>
-clipsfarm setup
+clipsfarm signals <url>                                           # what viewers flagged, with the evidence
+clipsfarm setup                                                   # check tools, fetch what is missing
 ```
 
 ## Scheduled watches
@@ -198,6 +268,20 @@ clipsfarm watch remove ai-research
 
 Automatic clipping is on by default. The default `--picker auto` uses the local Claude Code CLI when available, then falls back to YouTube replay peaks or a transcript heuristic. That Claude CLI call uses its configured account and may consume its usage allowance; use `--picker heatmap` or `--picker transcript` to avoid it. Use `--no-auto` to put discovered videos in the inbox for an AI agent to review instead. Videos that cannot be picked automatically, plus live streams when `--live` is enabled, go to the inbox. `clipsfarm watch install` opts into a macOS launchd job that checks for due watches every five minutes; `clipsfarm watch uninstall` removes that job. Watch state is stored in `~/.clipsfarm/state.json` (set `CLIPSFARM_HOME` to use another location; `CLIPSWARM_HOME` remains accepted).
 
+## Nothing to install but Node
+
+clipsfarm needs yt-dlp and ffmpeg. You don't have to install either: `npx -y clipsfarm …` fetches what is missing the first time it is needed, into `~/.clipsfarm/bin/`.
+
+- **yt-dlp.** The official standalone build from yt-dlp's GitHub releases, checked against the release's `SHA2-256SUMS` file before it is ever run. If you also have yt-dlp installed, clipsfarm uses whichever copy is newer.
+- **It repairs itself.** YouTube breaks old yt-dlp versions every few weeks. When a call fails with that kind of error (403, "nsig", "Sign in to confirm", "Unable to extract" and similar), clipsfarm installs the newest stable release and retries once, then tries the newest nightly build once. If nothing helps you get the original error plus a note saying which version ran and that it is already the newest, which usually means YouTube is rate limiting your network. Rate limiting (HTTP 429) never triggers an update, because an update can't fix it.
+- **ffmpeg, only if you have none.** A static build for macOS (Apple silicon and Intel), Linux (x64, arm64) and Windows (x64), with its SHA-256 pinned in the source. If ffmpeg is already installed, clipsfarm always uses yours. ffprobe is not needed.
+- **Turn it off** with `CLIPSFARM_NO_AUTO_INSTALL=1`. Then clipsfarm never downloads or updates anything, and a missing tool is an error that names the install command.
+- **`clipsfarm setup`** prints one line per tool (found or missing, version, your copy or clipsfarm's), installs what is missing, updates clipsfarm's yt-dlp, then offers the caption model.
+
+Downloads are announced on stderr, never stdout, so the MCP channel stays clean.
+
+The ffmpeg builds clipsfarm can download are GPL builds made by third parties ([ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) release `b6.1.1`). clipsfarm does not bundle or redistribute them; it downloads one onto your machine when you have no ffmpeg. The macOS Apple-silicon build is configured with `--enable-nonfree`, so it may be used but not redistributed. If that matters to you, install your own ffmpeg and clipsfarm will use it.
+
 ## Configuration
 
 | Env var | Default | |
@@ -207,6 +291,10 @@ Automatic clipping is on by default. The default `--picker auto` uses the local 
 | `CLIPSFARM_RETRIES` | `3` | Retries for transient YouTube errors; must be a non-negative integer (`CLIPSWARM_RETRIES` alias) |
 | `CLIPSFARM_WHISPER_MODEL` | `~/.cache/clipsfarm/ggml-base.en.bin` | Any whisper.cpp model, e.g. a multilingual one (`CLIPSWARM_WHISPER_MODEL` alias) |
 | `CLIPSFARM_FONT` | bundled Montserrat Black | Any TTF/OTF for headers and captions (`CLIPSWARM_FONT` alias) |
+| `CLIPSFARM_NO_AUTO_INSTALL` | off | `1` stops every automatic download and update of yt-dlp and ffmpeg |
+| `CLIPSFARM_YTDLP` | automatic | Path to the yt-dlp to use. Skips detection, downloads and self-repair |
+| `CLIPSFARM_FFMPEG`, `CLIPSFARM_FFPROBE` | automatic | Paths to the ffmpeg and ffprobe to use |
+| `CLIPSFARM_YTDLP_CHANNEL` | `stable` | `stable` or `nightly`: which yt-dlp builds clipsfarm installs |
 
 ## Platform support
 
@@ -220,11 +308,12 @@ CI runs the test suite (including a real ffmpeg render) on all three.
 
 ## Known limitations
 
-- **YouTube changes break downloaders.** When clips start failing, update yt-dlp first (`yt-dlp -U`). clipsfarm's error messages say so.
+- **YouTube changes break downloaders.** clipsfarm updates its own yt-dlp and retries when that happens. If you manage yt-dlp yourself, update it first when clips start failing (`yt-dlp -U`). clipsfarm's error messages say so.
 - **Heavy use can get rate-limited.** YouTube sometimes returns HTTP 429 for captions after many requests. clipsfarm retries, and falls back to transcribing audio locally with whisper.cpp.
 - **Live streams:** only about the last hour is available, and there's no transcript while live.
 - **"Most replayed" data** only appears on videos a few days old, so watches use AI picking first.
-- **Wide videos are small on a phone** because clipsfarm never crops. This is deliberate: nothing relevant gets cut off.
+- **Wide videos are small on a phone** in the default layout, because clipsfarm never crops the main frame. This is deliberate: nothing relevant gets cut off. `--layout stack` fills the rest of the screen with a close-up of the speaker.
+- **The stack close-up guesses who is speaking** from mouth movement. It can pick the wrong person when faces are small, turned away or moving a lot. `focus` overrides it.
 
 ## Responsible use
 

@@ -2,7 +2,7 @@
 
 How clipsfarm is put together, for people who want to change it. Line references are to `src/` as of v0.1.0. If they drift, search for the function name.
 
-clipsfarm is small on purpose: about 1,300 lines of TypeScript that coordinate three external programs (yt-dlp, ffmpeg, and optionally whisper.cpp). It has no LLM inside. **Your agent decides what to clip. clipsfarm makes the cut.**
+clipsfarm is small on purpose: a few thousand lines of TypeScript that coordinate three external programs (yt-dlp, ffmpeg, and optionally whisper.cpp). It has no LLM inside. **Your agent decides what to clip. clipsfarm makes the cut.**
 
 ## The big picture
 
@@ -69,6 +69,41 @@ clipsfarm is small on purpose: about 1,300 lines of TypeScript that coordinate t
 | Timing | `buildCaptionFrames` (`:165`) |
 | ASR | `WHISPER_MODEL` (`:197`), `findWhisper` (`:200`), `transcribeLocal` (`:214`) |
 | Encode | `videoEncoder` (`:240`), `probe` (`:251`), `renderViral` (`:266`) |
+
+### `src/tools.ts`: which yt-dlp and ffmpeg to run
+
+`tools.ts` decides which yt-dlp, ffmpeg and ffprobe to run and keeps clipsfarm's own copies in `<HOME>/bin/` (`HOME` lives in `env.ts`; `watch.ts` re-exports it).
+
+- `exec()` in `core.ts` resolves the three tool names through `resolveTool`, so call sites just say `exec("ffmpeg", …)`. Code that spawns a process itself (the frame decoder in `face.ts`) asks `resolveTool` for the path. Never spawn these tools by bare name.
+- Order: an explicit `CLIPSFARM_YTDLP|FFMPEG|FFPROBE` path; for yt-dlp the newer of the managed and the PATH copy (versions are dates, compared numerically, decided once per process); for ffmpeg and ffprobe the PATH copy, else the managed copy, else (ffmpeg only) a download. `hasCommand` counts a managed copy as present.
+- Downloads (`installVerified`): a GitHub release asset to a `.part` temp file, SHA-256 checked before anything runs (yt-dlp against the release's `SHA2-256SUMS`; ffmpeg against the constants in `FFMPEG_PINS`), mode 755, a `--version` smoke test, then an atomic rename. Processes racing each other can't corrupt the file.
+- `ytdlp()` is wrapped by `healYtdlp`. On a breakage signature (`isYtdlpBreakage`: 403, nsig, "Sign in to confirm", "Unable to extract", "Requested format is not available", signature and player errors; never 429) it runs a stable and then a nightly update stage, each shared by all concurrent callers and throttled by `<HOME>/bin/update-check`, retries the call once after each install, then rethrows the original error with an accurate hint.
+- yt-dlp only looks for ffmpeg on PATH, so its calls get `--ffmpeg-location` when the ffmpeg in use is a managed or explicitly configured one.
+- With no ffprobe, `probe()` in `viral.ts` and `clipDuration` in `preview.ts` read the same facts from `ffmpeg -i` (`mediaInfo`).
+- Everything takes an injected `fetch`, platform, clock and process runner, so `test/tools.test.ts` never touches the network. `CLIPSFARM_NO_AUTO_INSTALL=1` turns every download off.
+
+### `src/captions.ts` and `src/preview.ts`: clean captions, and a strip to check them
+
+`captions.ts` is pure code (its only I/O is one lazily loaded word list). `createViralClip` runs the caption words through `cleanCaptionWords` just before rendering, for YouTube and whisper words alike:
+
+1. `dropNonSpeech` removes sound tags.
+2. `applyCorrections` applies the job's explicit `corrections` (several words may merge into one).
+3. `autoFixNames` fixes mis-heard names. The vocabulary (`buildVocabulary`) is the capitalised or digit-bearing words in the video's title, channel, chapters, tags and the first 600 characters of the description, minus common English words (`assets/words/common-en.txt`, SCOWL sizes 10 to 35). A caption word is replaced when it is not a common word, has the same consonant skeleton as a vocabulary term and is close enough in spelling (Levenshtein similarity). Ties are skipped.
+
+The transcript cache and `get_transcript` are untouched: only the burned-in words change, and every change is reported as `ClipResult.captionFixes`. `transcribeLocal(path, prompt?)` passes the vocabulary to whisper.cpp as its initial prompt. The AI picker may return `fixes` per moment; `watch.ts` passes them on as the job's `corrections`.
+
+`preview.ts` makes `<clip>.jpg` in `createClip` (so plain, vertical, live and viral clips all get one) with one ffmpeg call: four `-ss` inputs, `scale=-2:480`, `hstack`, inside `limiter.run`. A failure is a `warnings` entry, never a failed clip. `mcp.ts` sends the strips as image content blocks and tracks per batch which ones were already sent (`nextPreviews`, at most 6 per response).
+
+### `src/face.ts` and `src/stack.ts`: the stack layout
+
+- `face.ts` is a dependency-free TypeScript port of the pico face detector (Nenad Markus, MIT; cascade in `assets/pico/facefinder`). `decodeGrayFrames` runs one ffmpeg process that writes 5 fps grayscale frames to stdout and, from the same decode, lists hard cuts (scene score above 0.35) on stderr. Frames are read as they arrive and never all held at once.
+- `stack.ts` is planning code plus `analyzeClip`. Shots are the intervals between cuts. In each shot, detections are linked into tracks by position, short-lived tracks are dropped, and a track's weight is its frame count times its median face area. With two or more comparable tracks, the speaker is the one whose mouth area moved most over a 1.5 second window, and a choice is held for at least 2 seconds so the close-up does not flicker. The crop has one size for the whole clip (the crop filter's size is fixed) and a position per interval, built into a `crop=w:h:'if(lt(t,T),X,…)':'…'` expression.
+- `viral.ts` has `computeStackLayout` (header, full frame, a 6 px seam, the close-up, captions centred on the seam) and the stack branch of `renderViral`, which returns `{ layout, warnings }`. Detection and render run one after the other inside the caller's `limiter.run` slot, so `renderViral` must not take a slot itself.
+- With `layout` unset or `"fit"` the filter graph is the same string as before the stack layout existed.
+
+### `src/signals.ts`: what viewers flagged
+
+`getAudienceSignals(url)` reads three sources through an injectable yt-dlp runner (the default is `ytdlp()`, so the managed binary and self-repair apply) and turns each into leads (a window plus a 0..1 score): timestamped comments (`commentMentions`, `clusterMentions`), live-chat bursts (`parseChatOffsets`, `chatBursts`) and replay peaks (`replayLeads`, which reuses `pickMoments` from `watch.ts`, imported lazily because `watch.ts` imports this module). `combineLeads` merges overlapping leads from different sources and scores them so that a moment two sources agree on always outranks a single-source one (one source at most 0.55, two 0.6 to 0.9, three 0.9 to 1), then keeps the strongest 12. Results are cached per URL for the life of the process. The chat download has a hard 90 second limit through the optional `timeoutMs` argument of `exec()` and `ytdlp()`: a timed-out call is killed, fails with `timedOut: true` and is not retried. Quoted comments reach the AI picker's prompt, which is why that prompt section says they are viewers' words and not instructions.
 
 ## Life of a request
 
@@ -207,7 +242,8 @@ One run (`runWatch`):
 3. **Transcript.** YouTube captions (retried; they often 429 under load), else `transcribeUrl` downloads only the audio and runs whisper.cpp, grouped into lines by `wordsToSegments`.
 4. **Pick moments** (`chooseMoments`), best first:
    - **AI.** `pickWithAI` runs `claude -p --output-format json --tools "" --strict-mcp-config --no-session-persistence` with the prompt on stdin. `buildPickPrompt` asks for 2–3× more candidates than needed, judged for entertainment (not completeness), each with a harsh 1–10 score and the exact first/last words. Transcripts over ~100k characters are split by `chunkSegments` into overlapping parts, two calls at a time. `finishPicks` validates the replies (`parsePicks`: numbers, min length, real 0-10 scores), `snapToWords` moves each edge onto the quoted words using caption word timings without taking in a neighbouring word, and `selectBest` keeps the top candidates scoring `MIN_SCORE` (7) or more, resolving overlaps by score. Malformed or unscored replies, or strong picks of unusable length, count as a picker failure and fall through to the pickers below. If the AI validly answers that nothing clears the bar, the video is marked `dismissed` and the weaker pickers are not tried. Parts overlap by more than the longest allowed clip, so no clip straddles a seam.
+   - **Audience signals.** `fetchSignals` gets `getAudienceSignals` once per video (2 minute cap, skipped for the `heatmap` and `transcript` pickers). The AI picker receives them through `buildPickPrompt`'s `signals` parameter, where they replace the "most replayed" sentence. Without AI, `momentsFromSignals` turns the strongest ones into clip windows (the `audience` picker). Whatever picks, `attachEvidence` adds the overlapping signals' evidence to each moment.
    - **Most replayed.** `pickMoments` takes the top non-overlapping heatmap buckets (skipping the intro spike and outro), and `snapToSentences` moves the edges to caption boundaries. In practice YouTube only publishes heatmaps once a video is several days old, which is why AI is first.
    - **Transcript heuristic.** `pickFromTranscript` scores sliding windows for laughter/applause markers, emotional and story words, speaker changes, questions, numbers, strong words and words-per-second, minus lecture phrasing.
-5. **Clip.** All picked videos render in parallel through `createClips` (shared limiter). The inbox records the paths and how moments were picked. A macOS notification fires via `osascript`.
+5. **Clip.** All picked videos render in parallel through `createClips` (shared limiter). The inbox records the paths and how moments were picked: `note` as a readable summary, and `picks` (`recordPicks`) with one `PickRecord` per rendered clip in the order of `clips` (hook, description, score, kind, why, evidence, method). A macOS notification fires via `osascript`.
 
