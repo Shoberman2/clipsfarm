@@ -7,9 +7,11 @@ import {
   cropExpression,
   cropFilter,
   cropOrigin,
+  cropOriginAt,
   cropSize,
   facelessRanges,
   focusPlan,
+  panKeyframes,
   parseFocus,
   planCrop,
   shotBounds,
@@ -250,6 +252,121 @@ test("cropExpression builds nested if/lt expressions", () => {
     cropFilter({ w: 400, h: 300, intervals: iv }),
     "crop=400:300:'if(lt(t,2.5),100,if(lt(t,6),300,100))':'if(lt(t,2.5),40,if(lt(t,6),60,40))'",
   );
+});
+
+// ---------- a moving speaker ----------
+
+/** A face walking in a straight line from x0 to x1 across the shot. */
+function walker(x0: number, x1: number, from: number, to: number, y = 300): FaceDet[] {
+  return face(0, y, from, to).map((d) => ({ ...d, x: x0 + ((x1 - x0) * (d.t - from)) / (to - from) }));
+}
+
+/** Evaluates an ffmpeg crop expression (if/lt only, plus + - * /) at time t. */
+function evalExpr(expr: string, t: number): number {
+  return new Function("t", "if_", "lt", `return ${expr.replace(/\bif\(/g, "if_(")};`)(t, (c: boolean, a: number, b: number) => (c ? a : b), (a: number, b: number) => (a < b ? 1 : 0)) as number;
+}
+
+test("planCrop: a still speaker keeps the exact crop expression it always had", () => {
+  // These strings were produced by the code before panning existed.
+  assert.equal(cropFilter(plan(face(640, 300, 0, 10))), "crop=338:288:'472':'180'");
+  assert.equal(
+    cropFilter(plan([...face(300, 300, 0, 4), ...face(980, 280, 4, 10)], [4])),
+    "crop=338:288:'if(lt(t,4),132,812)':'if(lt(t,4),180,160)'",
+  );
+  const left = (t: number) => (t < 4 || t >= 8 ? 6 : 1);
+  const right = (t: number) => (t >= 4 && t < 8 ? 6 : 1);
+  assert.equal(
+    cropFilter(plan([...face(350, 300, 0, 12, { motion: left }), ...face(900, 300, 0, 12, { motion: right })], [], 12)),
+    "crop=338:288:'if(lt(t,4.2),182,if(lt(t,8.2),732,182))':'if(lt(t,4.2),180,if(lt(t,8.2),180,180))'",
+  );
+});
+
+test("planCrop: jitter of a few pixels stays one fixed interval", () => {
+  const dets = face(640, 300, 0, 10).map((d) => ({ ...d, x: d.x + Math.sin(d.t * 9) * 6, y: d.y + Math.cos(d.t * 7) * 5 }));
+  const p = plan(dets);
+  assert.equal(p.intervals.length, 1);
+  assert.equal(p.intervals[0].x2, undefined);
+  assert.equal(cropFilter(p), "crop=338:288:'472':'180'");
+});
+
+test("planCrop: a speaker who walks across the shot stays in the close-up from start to end", () => {
+  const p = plan(walker(200, 1080, 0, 10));
+  assert.ok(p.intervals.length >= 8 && p.intervals.length <= 12, `${p.intervals.length} intervals`);
+  assert.ok(p.intervals.some((iv) => iv.x2 !== undefined), "has panning intervals");
+  for (const t of [0.2, 2.5, 5, 7.5, 9.8]) {
+    const faceX = 200 + 88 * t;
+    const o = cropOriginAt(p, t);
+    assert.ok(faceX >= o.x + 0.2 * p.w && faceX <= o.x + 0.8 * p.w, `t=${t}: face ${faceX} outside crop ${o.x}..${o.x + p.w}`);
+    // The ffmpeg expression gives the same value as the plan.
+    assert.ok(Math.abs(evalExpr(cropExpression(p.intervals, "x"), t) - o.x) < 0.01, `expression at ${t}`);
+    assert.ok(Math.abs(evalExpr(cropExpression(p.intervals, "y"), t) - o.y) < 0.01);
+  }
+  // A pan, not jumps: the position changes a little between close samples and never leaps.
+  for (let t = 0; t < 9.9; t += 0.1) assert.ok(Math.abs(cropOriginAt(p, t + 0.1).x - cropOriginAt(p, t).x) <= 40, `jump at ${t}`);
+  // One crop size for the whole clip.
+  assert.ok(cropFilter(p).startsWith("crop=338:288:"));
+});
+
+test("planCrop: a pan inside a turn is continuous, and the next turn still jumps", () => {
+  const p = plan([...walker(200, 700, 0, 5), ...face(1000, 300, 5, 10)], [5]);
+  const at = (t: number) => cropOriginAt(p, t).x;
+  assert.ok(Math.abs(at(4.99) - at(4.5)) < 40);
+  assert.ok(at(5.01) - at(4.99) > 100, "a hard cut still jumps");
+});
+
+test("panKeyframes: a sudden jump to another face is held, then approached no faster than one crop width per second", () => {
+  const w = 338;
+  const dets = [...face(200, 300, 0, 5), ...face(1000, 300, 5, 12)];
+  const keys = panKeyframes(dets, 0, 12, 12, w);
+  for (let i = 1; i < keys.length; i++) assert.ok(Math.hypot(keys[i].x - keys[i - 1].x, keys[i].y - keys[i - 1].y) <= w + 1e-6, `step ${i}`);
+  // The first keyframe after the jump holds the old position.
+  assert.ok(Math.abs(keys[5].x - 200) < 1, `held at ${keys[5].x}`);
+  // Seen again, the new place is approached in steps of at most one crop width per second.
+  assert.ok(keys[6].x > 200 && keys[6].x <= 200 + w + 1e-6);
+  assert.ok(Math.abs(keys[12].x - 1000) < 1, `settled at ${keys[12].x}`);
+  // A lone one-sample glitch is ignored altogether.
+  const glitch = face(300, 300, 0, 10).map((d) => (d.t === 5 ? { ...d, x: 1100 } : d));
+  const g = panKeyframes(glitch, 0, 10, 10, w);
+  for (const k of g) assert.ok(Math.abs(k.x - 300) < 1);
+});
+
+test("panKeyframes: moves under 3% of the crop width hold the position", () => {
+  const dets = walker(500, 506, 0, 10);
+  const keys = panKeyframes(dets, 0, 10, 10, 338);
+  assert.ok(keys.every((k) => k.x === keys[0].x));
+});
+
+test("planCrop: a long moving clip stays within 60 intervals and still tracks the face", () => {
+  const p = plan(walker(100, 1180, 0, 150), [], 150);
+  assert.ok(p.intervals.length <= 60, `${p.intervals.length} intervals`);
+  assert.ok(p.intervals.length >= 40);
+  for (const t of [1, 75, 149]) {
+    const faceX = 100 + (1080 / 150) * t;
+    const o = cropOriginAt(p, t);
+    assert.ok(faceX >= o.x + 0.15 * p.w && faceX <= o.x + 0.85 * p.w, `t=${t}`);
+  }
+  assert.equal(p.intervals[p.intervals.length - 1].to, 150);
+  for (let i = 1; i < p.intervals.length; i++) assert.equal(p.intervals[i].from, p.intervals[i - 1].to);
+});
+
+test("simplifyIntervals never joins or merges away a panning interval while fixed ones remain", () => {
+  const pan: CropInterval = { from: 2, to: 4, x: 100, y: 10, x2: 200, y2: 10 };
+  const joined = simplifyIntervals([{ from: 0, to: 2, x: 100, y: 10 }, pan, { from: 4, to: 6, x: 200, y: 10 }]);
+  assert.equal(joined.length, 3);
+  const merged = simplifyIntervals([{ from: 0, to: 0.5, x: 0, y: 0 }, pan, { from: 4, to: 8, x: 200, y: 10 }], 2);
+  assert.equal(merged.length, 2);
+  assert.ok(merged.some((iv) => iv.x2 === 200));
+});
+
+test("cropExpression: a panning interval is its start plus the distance times the share elapsed", () => {
+  const iv: CropInterval[] = [
+    { from: 0, to: 2, x: 100, y: 40, x2: 160, y2: 40 },
+    { from: 2, to: 4, x: 160, y: 40, x2: 100, y2: 50 },
+    { from: 4, to: 6, x: 100, y: 50, x2: 100, y2: 50 },
+  ];
+  assert.equal(cropExpression(iv, "x"), "if(lt(t,2),100+(60)*(t-0)/2,if(lt(t,4),160+(-60)*(t-2)/2,100))");
+  assert.equal(cropExpression(iv, "y"), "if(lt(t,2),40,if(lt(t,4),40+(10)*(t-2)/2,50))");
+  assert.equal(cropExpression([iv[1]], "x"), "160+(-60)*(t-2)/2");
 });
 
 // ---------- manual focus ----------

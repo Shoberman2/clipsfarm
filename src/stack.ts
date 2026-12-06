@@ -31,6 +31,9 @@ export interface CropInterval {
   to: number;
   x: number;
   y: number;
+  /** Where a panning interval ends; the crop moves in a straight line from (x, y) to here. Fixed intervals leave these out. */
+  x2?: number;
+  y2?: number;
 }
 
 export interface CropPlan {
@@ -63,6 +66,13 @@ export const MOTION_RATIO = 1.3;
 export const MIN_MOTION = 0.25; // gray levels; below this a mouth is treated as still
 export const HOLD = 2; // seconds a speaker choice is kept
 export const MAX_INTERVALS = 60;
+/** A speaker turn is a pan only when the smoothed face centre strays this far (share of the crop width / height) from the turn's median. */
+export const PAN_TRIGGER = 0.15;
+export const PAN_SMOOTH = 1.5; // seconds: median window over the face centres
+export const PAN_KEY_SPACING = 1; // seconds between keyframes (wider on long clips, to stay within MAX_INTERVALS)
+export const PAN_MIN_MOVE = 0.03; // moves smaller than this share of the crop width are jitter: hold
+export const PAN_MAX_SPEED = 1; // crop widths per second; a faster jump is a detector switching faces
+export const PAN_STEADY = 0.1; // a far-off face seen twice within this share of the crop width is really there
 const MIN_CUT_GAP = 0.5;
 export const MIN_SMALL_FRAMES = 3; // sightings a track of small faces needs
 export const CENTRE_AFTER = 1; // a shot with no face this long (seconds) centres the close-up; shorter ones keep the last position
@@ -209,17 +219,22 @@ export function cropOrigin(cx: number, cy: number, w: number, h: number, srcW: n
   return { x, y };
 }
 
+/** True when the interval moves the crop (its end differs from its start). */
+const isPan = (iv: CropInterval) => (iv.x2 !== undefined && iv.x2 !== iv.x) || (iv.y2 !== undefined && iv.y2 !== iv.y);
+
 /** Joins intervals with the same crop position, then merges the shortest ones until at most `max` remain. */
 export function simplifyIntervals(intervals: CropInterval[], max = MAX_INTERVALS): CropInterval[] {
   const out: CropInterval[] = [];
   for (const iv of intervals) {
     const prev = out[out.length - 1];
-    if (prev && prev.x === iv.x && prev.y === iv.y) prev.to = iv.to;
+    if (prev && prev.x === iv.x && prev.y === iv.y && !isPan(prev) && !isPan(iv)) prev.to = iv.to;
     else out.push({ ...iv });
   }
   while (out.length > max) {
-    let k = 0;
-    for (let i = 1; i < out.length; i++) if (out[i].to - out[i].from < out[k].to - out[k].from) k = i;
+    // A panning interval is merged away only when nothing else is left to merge, so its motion survives.
+    const pool = out.some((iv) => !isPan(iv)) ? (iv: CropInterval) => !isPan(iv) : () => true;
+    let k = out.findIndex(pool);
+    for (let i = k + 1; i < out.length; i++) if (pool(out[i]) && out[i].to - out[i].from < out[k].to - out[k].from) k = i;
     // Absorb the shortest into its longer neighbour, which keeps its own position.
     const left = out[k - 1];
     const right = out[k + 1];
@@ -231,13 +246,82 @@ export function simplifyIntervals(intervals: CropInterval[], max = MAX_INTERVALS
   return out;
 }
 
+// ---------- following a moving speaker ----------
+
+interface Pt { x: number; y: number }
+
+/** Median face centre over a window of PAN_SMOOTH seconds around `t`; the nearest sighting when the window is empty. */
+function smoothedCentre(dets: FaceDet[], t: number): Pt {
+  let near = dets.filter((d) => Math.abs(d.t - t) <= PAN_SMOOTH / 2 + 1e-9);
+  if (!near.length) {
+    let best = dets[0];
+    for (const d of dets) if (Math.abs(d.t - t) < Math.abs(best.t - t)) best = d;
+    near = [best];
+  }
+  return { x: median(near.map((d) => d.x)), y: median(near.map((d) => d.y)) };
+}
+
+/**
+ * Does the speaker really move inside this turn? True when the smoothed face
+ * centre leaves the turn's median by more than 15% of the crop width or height.
+ * A speaker who only sways or fidgets stays under it and keeps one fixed crop.
+ */
+export function isPanning(dets: FaceDet[], w: number, h: number): boolean {
+  if (dets.length < 2) return false;
+  const mx = median(dets.map((d) => d.x));
+  const my = median(dets.map((d) => d.y));
+  return dets.some((d) => {
+    const c = smoothedCentre(dets, d.t);
+    return Math.abs(c.x - mx) > PAN_TRIGGER * w || Math.abs(c.y - my) > PAN_TRIGGER * h;
+  });
+}
+
+/**
+ * Face centres at `n + 1` evenly spaced times from `from` to `to`, smoothed, with jitter and
+ * face-switches ignored: a step under 3% of the crop width holds the position, a step faster
+ * than one crop width per second is held until the new place is seen twice, then approached
+ * at that top speed.
+ */
+export function panKeyframes(dets: FaceDet[], from: number, to: number, n: number, w: number): { t: number; x: number; y: number }[] {
+  const keys: { t: number; x: number; y: number }[] = [];
+  let cur: Pt | undefined;
+  let pending: Pt | undefined;
+  for (let j = 0; j <= n; j++) {
+    const t = from + ((to - from) * j) / n;
+    const cand = smoothedCentre(dets, t);
+    if (!cur) cur = cand;
+    else {
+      const d = Math.hypot(cand.x - cur.x, cand.y - cur.y);
+      const maxStep = PAN_MAX_SPEED * w * ((to - from) / n);
+      if (d < PAN_MIN_MOVE * w) {
+        // jitter: hold
+      } else if (d <= maxStep) {
+        cur = cand;
+        pending = undefined;
+      } else if (pending && Math.hypot(cand.x - pending.x, cand.y - pending.y) <= PAN_STEADY * w) {
+        cur = { x: cur.x + ((cand.x - cur.x) * maxStep) / d, y: cur.y + ((cand.y - cur.y) * maxStep) / d };
+        pending = cand;
+      } else pending = cand;
+    }
+    keys.push({ t, x: cur.x, y: cur.y });
+  }
+  return keys;
+}
+
+/** Where the crop's top-left corner is at time `t`: the same value the ffmpeg expression gives. */
+export function cropOriginAt(plan: CropPlan, t: number): Pt {
+  const iv = plan.intervals.find((i) => t < i.to) ?? plan.intervals[plan.intervals.length - 1];
+  const f = iv.to > iv.from ? clamp((t - iv.from) / (iv.to - iv.from), 0, 1) : 0;
+  return { x: iv.x + ((iv.x2 ?? iv.x) - iv.x) * f, y: iv.y + ((iv.y2 ?? iv.y) - iv.y) * f };
+}
+
 /** Turns detections into a crop plan, or undefined when no usable face was found anywhere. */
 export function planCrop(input: PlanInput): CropPlan | undefined {
   const { srcW, srcH, duration, panelAspect } = input;
   const dt = input.sampleDt ?? 1 / DETECT_FPS;
   const bounds = shotBounds(input.cuts, duration);
 
-  interface Raw { from: number; to: number; cx?: number; cy?: number }
+  interface Raw { from: number; to: number; cx?: number; cy?: number; dets?: FaceDet[] }
   const raws: Raw[] = [];
   const faceSizes: number[] = [];
   for (let i = 0; i < bounds.length - 1; i++) {
@@ -249,7 +333,7 @@ export function planCrop(input: PlanInput): CropPlan | undefined {
     if (!segs.length) raws.push({ from, to });
     for (const s of segs) {
       const c = trackCentre(s.track);
-      raws.push({ from: s.from, to: s.to, cx: c.x, cy: c.y });
+      raws.push({ from: s.from, to: s.to, cx: c.x, cy: c.y, dets: s.track.dets.filter((d) => d.t >= s.from - 1e-9 && d.t < s.to) });
       faceSizes.push(...s.track.dets.filter((d) => d.t >= s.from && d.t < s.to + dt).map((d) => d.size));
     }
   }
@@ -258,12 +342,32 @@ export function planCrop(input: PlanInput): CropPlan | undefined {
   const { w, h } = cropSize(median(faceSizes), srcW, srcH, panelAspect);
   const centre = cropOrigin(srcW / 2, srcH / 2, w, h, srcW, srcH, 0.5);
   let prev = centre;
-  const intervals: CropInterval[] = raws.map((r) => {
+  // Turns where the speaker really moves are followed with a pan; every other turn keeps one fixed position.
+  const panning = raws.map((r) => r.cx !== undefined && r.dets !== undefined && isPanning(r.dets, w, h));
+  const panTime = raws.reduce((n, r, i) => n + (panning[i] ? r.to - r.from : 0), 0);
+  // Keyframes about every second, spaced wider when the clip would otherwise pass the interval limit.
+  const spare = MAX_INTERVALS - raws.length;
+  const spacing = spare > 0 ? Math.max(PAN_KEY_SPACING, panTime / spare) : Infinity;
+  const intervals: CropInterval[] = [];
+  raws.forEach((r, i) => {
+    if (panning[i]) {
+      const n = Math.max(1, Math.floor((r.to - r.from) / spacing));
+      const keys = panKeyframes(r.dets!, r.from, r.to, n, w).map((k) => ({ ...k, ...cropOrigin(k.x, k.y, w, h, srcW, srcH) }));
+      for (let j = 0; j < n; j++) {
+        const [a, b] = [keys[j], keys[j + 1]];
+        const iv: CropInterval = { from: a.t, to: b.t, x: a.x, y: a.y };
+        if (b.x !== a.x || b.y !== a.y) [iv.x2, iv.y2] = [b.x, b.y];
+        intervals.push(iv);
+      }
+      prev = { x: keys[n].x, y: keys[n].y };
+      intervals[intervals.length - 1].to = r.to;
+      return;
+    }
     if (r.cx !== undefined && r.cy !== undefined) prev = cropOrigin(r.cx, r.cy, w, h, srcW, srcH);
     // No face: after a camera cut the last position points at nothing in particular, so a real shot
     // looks at the middle of the frame; a flash cut keeps the last position (no double jump).
     else if (r.to - r.from >= CENTRE_AFTER) prev = centre;
-    return { from: r.from, to: r.to, x: prev.x, y: prev.y };
+    intervals.push({ from: r.from, to: r.to, x: prev.x, y: prev.y });
   });
   return { w, h, intervals: simplifyIntervals(intervals) };
 }
@@ -306,9 +410,14 @@ const num = (n: number) => String(Math.round(n * 1000) / 1000);
  * it ('...') inside the filtergraph so the commas are not read as filter separators.
  */
 export function cropExpression(intervals: CropInterval[], axis: "x" | "y"): string {
-  const values = intervals.map((iv) => iv[axis]);
-  let expr = String(values[values.length - 1]);
-  for (let i = intervals.length - 2; i >= 0; i--) expr = `if(lt(t,${num(intervals[i].to)}),${values[i]},${expr})`;
+  // A fixed interval is its position; a panning one is the start plus the distance times the share of the interval elapsed.
+  const value = (iv: CropInterval) => {
+    const end = axis === "x" ? iv.x2 : iv.y2;
+    if (end === undefined || end === iv[axis]) return String(iv[axis]);
+    return `${iv[axis]}+(${end - iv[axis]})*(t-${num(iv.from)})/${num(iv.to - iv.from)}`;
+  };
+  let expr = value(intervals[intervals.length - 1]);
+  for (let i = intervals.length - 2; i >= 0; i--) expr = `if(lt(t,${num(intervals[i].to)}),${value(intervals[i])},${expr})`;
   return expr;
 }
 
