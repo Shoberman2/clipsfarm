@@ -123,6 +123,8 @@ clipsfarm clip <url> 6 14.4 --viral --layout stack --focus 0.3,0.4     # x,y as 
 
 In a batch file or over MCP: `"layout": "stack"`, and optionally `"focus": "left"` or `"focus": { "x": 0.3, "y": 0.4 }`.
 
+Small faces are found too. In a wide shot of two people at a table the faces are only 4 to 6% of the frame width, so a shot where the normal pass finds nobody gets a second, finer pass. A shot that still has no face (b-roll, a chart) centres the close-up when it lasts a second or longer; a shorter one keeps the last position. The detector finds faces that look at the camera or are slightly turned: two people facing each other in profile are found only now and then, and the close-up then follows whichever one it found.
+
 Use it for talking heads, interviews and podcasts. Leave it off for screen recordings, charts and gameplay. When stack does not fit (the video is vertical or square, or no face was found and no `focus` was given), the clip is rendered with the normal layout and `warnings` says why. Face detection runs on your machine with a small built-in detector ([pico](https://github.com/nenadmarkus/pico), MIT licence), so nothing is uploaded and nothing needs installing.
 
 ### Captions that spell names right
@@ -131,9 +133,10 @@ Auto-captions get names wrong, and a misspelled name burned into a video is the 
 
 1. **Sound tags are removed**: `[snorts]`, `[laughter]`, `[music]`, `(applause)`, `♪`, `>>` and the like.
 2. **Your corrections** replace words: `--fix "open ai=OpenAI"` on the command line (repeat the flag, or separate pairs with `;`), or `corrections` in a job. Matching ignores case and punctuation, and `from` may be several words.
-3. **Names are fixed automatically** from the video's title, channel, chapters, tags and the start of its description. YouTube wrote "invidious" where the speaker said "NVIDIA's"; with a title like "How NVIDIA's Jensen Huang…" the caption reads NVIDIA'S. It is conservative on purpose: it only touches words that sound like one of those names, never common English words ("apply" stays "apply" next to "Apple"), and it skips ties. Turn it off with `--no-autofix` or `autoFix: false`.
+3. **Double quotes are removed.** whisper writes them into its text, and because captions show one to three words at a time they would dangle (`"GENSON,`). Apostrophes stay.
+4. **Names are fixed automatically** from the video's title, channel, chapters, tags and the start of its description. YouTube wrote "invidious" where the speaker said "NVIDIA's", and whisper wrote "Genson" for "Jensen"; with a title like "How NVIDIA's Jensen Huang…" the captions read NVIDIA'S and JENSEN. It is conservative on purpose: it only touches words that sound like one of those names, never common English words ("apply" stays "apply" next to "Apple"), and it skips ties. Real names get extra protection: a word on a list of common US surnames and given names is only rewritten when it is spelled almost the same, so "Johnson" never becomes "Jensen". Turn it off with `--no-autofix` or `autoFix: false`.
 
-Only the burned-in captions change. `get_transcript` and `search_transcript` still return YouTube's text exactly as it is. Every replacement is reported in the result as `captionFixes` (`from`, `to`, `count`, `auto`), so a wrong fix is easy to spot and undo. When whisper makes the captions, the same names are given to it as a hint.
+Only the burned-in captions change. `get_transcript` and `search_transcript` still return YouTube's text exactly as it is. Every replacement is reported in the result as `captionFixes` (`from`, `to`, `count`, `auto`), so a wrong fix is easy to spot and undo. When whisper makes the captions, the same names are given to it as a hint (for the whole clip with whisper.cpp 1.8 or newer, for the first 30 seconds with older builds).
 
 ### A preview of every clip
 
@@ -232,14 +235,18 @@ clipsfarm signals "https://www.youtube.com/watch?v=9wq3VHsL_bE"
 ```
 
 ```
-Strongest: 1:05:30 (★0.87), 1:15:00 (★0.76), 1:10:50 (★0.70)
-[1:05:30-1:08:55] ★0.87 chat+replays: chat ran at 10.6x its usual rate; one of the most replayed parts
-[1:10:50-1:11:33] ★0.70 chat+replays: chat ran at 3x its usual rate; one of the most replayed parts
+Strongest: 1:03:20 (★0.89), 1:15:00 (★0.78), 1:10:30 (★0.73)
+[38:20-39:15] ★0.39 chat: chat ran at 5.7x its usual rate
+[43:23-43:53] ★0.19 replays: one of the most replayed parts
+...
+[1:03:20-1:08:55] ★0.89 chat+replays: chat ran at 10.6x its usual rate, busiest at 1:07:30; one of the most replayed parts
+[1:10:30-1:11:33] ★0.73 chat+replays: chat ran at 3.3x its usual rate; one of the most replayed parts
+[1:15:00-1:16:25] ★0.78 chat+replays: chat ran at 4.5x its usual rate, busiest at 1:15:20; one of the most replayed parts
 ...
 Sources: 0 comments fetched, 0 with timestamps; chat 10871 messages; most-replayed curve yes
 ```
 
-That is a past NASA launch broadcast. The first line says the chat ran at ten times its usual rate there, and the same stretch is among the most replayed. Each line is `[start-end] ★strength sources: evidence`. Strength runs from 0 to 1, and a moment two sources agree on always outranks a moment with one. At most 12 are returned, in time order.
+That is a past NASA launch broadcast (comments are off on NASA's videos, so chat and replays carry it). The strongest line covers the countdown: the chat ran at ten times its usual rate, the same stretch is among the most replayed, and the chat peaked at 1:07:30, 15 seconds after liftoff. Each line is `[start-end] ★strength sources: evidence`. Strength runs from 0 to 1, and a moment two sources agree on always outranks a moment with one. A chat signal longer than a minute says where the chat was busiest, and the `audience` picker cuts around that point instead of starting at the beginning of the signal. At most 12 are returned, in time order.
 
 - **Comments.** The top 300 comments (`--comments N` to change that). Comments with four or more timestamps are chapter lists and are ignored. Mentions within 12 seconds of each other count as one moment, and a comment weighs more the more likes it has. Videos with comments turned off add nothing here.
 - **Live chat.** For videos that were live streams, up to 4 hours long. A 10-second stretch is a burst when it has at least 8 messages and at least 3 times the usual number.
