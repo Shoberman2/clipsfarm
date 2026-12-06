@@ -199,19 +199,30 @@ export function resolveCommand(bin: string): string | undefined {
 /** yt-dlp, ffmpeg and ffprobe also count when clipsfarm keeps its own copy (see tools.ts). */
 export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : resolveCommand(bin) !== undefined);
 
-export async function exec(cmd: string, args: string[]): Promise<string> {
+export async function exec(cmd: string, args: string[], timeoutMs?: number): Promise<string> {
   // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
   const bin = isToolName(cmd) ? await resolveTool(cmd) : cmd;
   return new Promise((resolve, reject) => {
     const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
+    let timedOut = false;
+    // Optional time limit: the process is killed and the call fails with `timedOut` set.
+    const timer = timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          p.kill();
+        }, timeoutMs)
+      : undefined;
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
-    p.on("error", (e) =>
-      reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`)),
-    );
+    p.on("error", (e) => {
+      clearTimeout(timer);
+      reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`));
+    });
     p.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) return reject(Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs! / 1000)}s`), { timedOut: true }));
       if (code === 0) return resolve(out);
       // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
       reject(Object.assign(new Error(`${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`), { stderr: err }));
@@ -239,7 +250,7 @@ let jsRuntimeArgs: Promise<string[]> | undefined;
  * yt-dlp needs a JavaScript runtime to download from YouTube and only enables
  * Deno by default. Node is always present when clipsfarm runs, so offer it.
  */
-export function ytdlp(args: string[]): Promise<string> {
+export function ytdlp(args: string[], timeoutMs?: number): Promise<string> {
   // YouTube breaks old yt-dlp versions regularly. healYtdlp updates the managed copy and retries once.
   return healYtdlp(
     () => {
@@ -250,7 +261,7 @@ export function ytdlp(args: string[]): Promise<string> {
       return jsRuntimeArgs.then(async (extra) => {
         // yt-dlp finds ffmpeg only on PATH: point it at clipsfarm's managed copy when that is the one in use.
         const ff = await ffmpegLocation(!args.includes("-J") && !args.includes("--flat-playlist"));
-        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args]);
+        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs);
       });
     },
     () => (jsRuntimeArgs = undefined), // a different yt-dlp may support different flags
@@ -272,6 +283,8 @@ export interface RawInfo {
   uploader?: string;
   duration: number | null;
   is_live?: boolean;
+  /** True for a finished live stream (its chat replay may exist). */
+  was_live?: boolean;
   live_status?: string;
   formats?: RawFormat[];
   chapters?: { title: string; start_time: number; end_time: number }[] | null;

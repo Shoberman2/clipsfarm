@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { createClip, formatTime, getTranscript, getVideoInfo, parseTime, searchTranscript, type ClipResult } from "./core.js";
 import { nextPreviews } from "./preview.js";
+import { registerSignalTools } from "./signals.js";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${(e as Error).message}` }], isError: true });
@@ -352,6 +353,8 @@ export async function startMcpServer(defaultOutDir: string) {
       }
     },
   );
+
+  registerSignalTools(server, defaultOutDir);
 
   await server.connect(new StdioServerTransport());
 }
