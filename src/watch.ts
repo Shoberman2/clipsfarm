@@ -463,7 +463,9 @@ async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick
     else if (words === undefined && !transcriptNote.includes("Local"))
       transcriptNote += " Install whisper.cpp and run `clipsfarm setup` to transcribe locally when captions are unavailable.";
   }
-  const audience = await fetchSignals(url);
+  // "heatmap" and "transcript" are the pickers people choose to keep a run cheap: no comments or chat requests for them.
+  const cheap = watch.picker === "heatmap" || watch.picker === "transcript";
+  const audience = cheap ? undefined : await fetchSignals(url);
   const { moments, method, warnings, skipped } = await chooseMoments(watch, info, segs, audience);
   if (skipped) return { status: "dismissed", note: [`Not clipped: the AI found no moment worth posting; ${skipped}.`, ...warnings].join(" ") };
   if (!segs.length && transcriptNote) warnings.push(transcriptNote);
