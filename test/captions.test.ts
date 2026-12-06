@@ -40,6 +40,21 @@ test("dropNonSpeech keeps speech glued to a tag in the same token", () => {
   assert.equal(texts(dropNonSpeech(words("[Music] go 1) first"))), "go 1) first");
 });
 
+test("dropNonSpeech keeps speech outside a tag that never closes at the end of the clip", () => {
+  const w = (text: string, i: number): Word => ({ start: i, end: i + 0.5, text });
+  assert.deepEqual(dropNonSpeech([w("[Music]Welcome[laughter", 0)]), [w("Welcome", 0)]);
+  assert.deepEqual(dropNonSpeech([w("so", 0), w("[Music]Welcome[laughter", 1), w("and", 2), w("more", 3)]), [w("so", 0), w("Welcome", 1)]);
+  // A tag that only opens and has no speech around it is still dropped.
+  assert.equal(texts(dropNonSpeech(words("thanks (upbeat music"))), "thanks");
+});
+
+test("dropNonSpeech: punctuation after a removed tag sticks to the word before it", () => {
+  const w = (text: string, i: number): Word => ({ start: i, end: i + 0.5, text });
+  assert.deepEqual(dropNonSpeech([w("Hello[Music],", 0)]), [w("Hello,", 0)]);
+  assert.deepEqual(dropNonSpeech([w("Hello[Music]...", 0)]), [w("Hello...", 0)]);
+  assert.deepEqual(dropNonSpeech([w("Hello(laughs)there", 0)]), [w("Hello there", 0)]);
+});
+
 test("dropNonSpeech keeps real words when a bracket never closes", () => {
   const long = "( " + "word ".repeat(30);
   const out = dropNonSpeech(words(long.trim()));

@@ -441,12 +441,17 @@ test("momentsFromSignals cuts a long chat signal around its peak, and leaves sho
   const near = (got: number, want: number) => assert.ok(Math.abs(got - want) <= 0.5, `${got} is not near ${want}`); // the snap to caption lines adds a small pad
   near(m.end, 4050);
   near(m.start, 4005);
-  // Never before the signal's start, never past its end or the video's end.
+  // Never before the signal's start or past the video's end; the signal's own end does not cap it.
   const early = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 3810 }], [], 5000, 1, 45)[0];
   near(early.start, 3800);
   near(early.end, 3820);
   const late = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 4130 }], [], 5000, 1, 45)[0];
-  near(late.end, 4135);
+  near(late.end, 4140);
+  // A chat lead ends 5 s after its last slot starts: when the busiest slot is the last one (80 to 90, signal ends at 85),
+  // the pick still runs to the end of that slot.
+  const lastSlot = w.momentsFromSignals([{ ...sig(10, 85, 0.9, "last slot", ["chat"]), peak: 80 }], [], 1000, 1, 45)[0];
+  near(lastSlot.end, 90);
+  near(lastSlot.start, 45);
   const tail = w.momentsFromSignals([{ ...sig(3800, 4135, 0.9, "x", ["chat"]), peak: 4130 }], [], 4120, 1, 45)[0];
   near(tail.end, 4120);
   // A signal no longer than the clip, with or without a peak, keeps today's rule: it starts where the signal starts.

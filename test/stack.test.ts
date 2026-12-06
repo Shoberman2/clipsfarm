@@ -412,6 +412,25 @@ test("boxMotion: still frames give 0, a drift is ignored, a changed patch is not
 
 // ---------- small faces (second pass) ----------
 
+test("planCrop: on a long shot the keyframes that matter are kept, so a brief move is followed", () => {
+  // 150 s: still at x=500, a 2 s move of 420 px (210 px/s) starting at 68 s, then still at x=920.
+  const path = (t: number) => (t < 68 ? 500 : t > 70 ? 920 : 500 + 210 * (t - 68));
+  const dets = face(0, 300, 0, 150).map((d) => ({ ...d, x: path(d.t) }));
+  const p = plan(dets, [], 150);
+  assert.ok(p.intervals.length <= 60, `${p.intervals.length} intervals`);
+  for (let t = 0.5; t < 150; t += 0.5) {
+    const o = cropOriginAt(p, t);
+    const faceX = path(t);
+    assert.ok(faceX >= o.x + 0.15 * p.w && faceX <= o.x + 0.85 * p.w, `t=${t}: face ${faceX} vs crop ${o.x}..${o.x + p.w}`);
+  }
+  // A speaker who keeps moving for the whole shot still fits in 60 intervals.
+  const wobble = face(0, 300, 0, 150).map((d) => ({ ...d, x: 640 + 420 * Math.sin(d.t / 4) }));
+  const q = plan(wobble, [], 150);
+  assert.ok(q.intervals.length <= 60, `${q.intervals.length} intervals`);
+  assert.equal(q.intervals[q.intervals.length - 1].to, 150);
+  for (let i = 1; i < q.intervals.length; i++) assert.equal(q.intervals[i].from, q.intervals[i - 1].to);
+});
+
 test("buildTracks: a track of small faces needs 3 sightings, even in a short shot", () => {
   const small = (t: number, x = 480): FaceDet => ({ t, x, y: 400, size: 70, score: 6, small: true });
   assert.equal(buildTracks([small(0), small(0.4)], 5).length, 0, "two sightings in a 1 s shot");

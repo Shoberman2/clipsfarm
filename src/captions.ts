@@ -52,10 +52,9 @@ function outsideTag(text: string, depth: number): { parts: string[]; depth: numb
 
 /** The speech left in a token once its tags are cut out: ♪ and a leading ">>" go too. Empty when nothing is left. */
 function speechOf(parts: string[]): string {
-  return parts
-    .map((p) => p.replace(/[♪♫]/g, "").replace(/^>{2,}/, "").trim())
-    .filter((p) => p && !/^>+$/.test(p))
-    .join(" ");
+  const pieces = parts.map((p) => p.replace(/[♪♫]/g, "").replace(/^>{2,}/, "").trim()).filter((p) => p && !/^>+$/.test(p));
+  // A piece that is only punctuation ("Hello[Music],") sticks to the piece before it.
+  return pieces.reduce((acc, p, i) => (i > 0 && /^[\p{P}]+$/u.test(p) ? acc + p : acc ? `${acc} ${p}` : p), "");
 }
 
 /**
@@ -94,7 +93,8 @@ export function dropNonSpeech(words: Word[]): Word[] {
       depth = 0;
     }
   }
-  // A tag left open at the end of the clip is dropped, like a closed one.
+  // A tag left open at the end of the clip is dropped, like a closed one, but speech outside the tags stays.
+  for (const h of held) emit(h.w, h.parts);
   return out;
 }
 
