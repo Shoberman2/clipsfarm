@@ -21,7 +21,7 @@ export interface Moment {
   score?: number;
   /** AI picks only: what makes it work (humor, conflict, surprise, story, emotion, quote). */
   kind?: string;
-  /** AI picks only: post description to paste when uploading (clipswarm appends the source credit). */
+  /** AI picks only: post description to paste when uploading (clipsfarm appends the source credit). */
   description?: string;
   /** AI picks only: the exact first / last words spoken, used to snap the cut to word timings. */
   firstWords?: string;
@@ -162,7 +162,7 @@ Description rules:
 - Add what the header doesn't say: who is talking and the context or stakes a stranger needs. Don't repeat the header, and don't give away the payoff.
 - Only claims the clip itself supports. Never invent numbers, quotes or outcomes.
 - No engagement bait ("follow for more", "comment below", "tag a friend", "like if you agree"), no hashtags, emoji or em dashes, and none of the AI tells above.
-- Don't credit the source; clipswarm adds the credit line itself.
+- Don't credit the source; clipsfarm adds the credit line itself.
 
 Transcript (each line starts with its time in seconds; ">>" marks a new speaker; [laughter] and [applause] are sounds):
 ${lines.join("\n")}
