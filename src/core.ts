@@ -337,6 +337,11 @@ export function forgetRawInfo(url: string): void {
   infoCache.delete(url);
 }
 
+/** Stores metadata read elsewhere as the cached metadata for a URL, as if getRawInfo had just fetched it. */
+export function primeRawInfo(url: string, info: RawInfo): void {
+  infoCache.set(url, { at: Date.now(), p: Promise.resolve(info) });
+}
+
 /** Metadata already fetched for this URL, whatever its age. Never touches the network. */
 function cachedRawInfo(url: string): Promise<RawInfo | undefined> {
   return (infoCache.get(url)?.p ?? Promise.resolve(undefined)).catch(() => undefined);

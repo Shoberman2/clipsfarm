@@ -335,7 +335,7 @@ export function momentsFromSignals(signals: Signal[], segs: TranscriptSegment[],
     if (s.peak !== undefined && s.end - s.start > clipSec) {
       // A long chat signal (a countdown, a long event): cut around where the chat peaked. Chat reacts
       // after the moment, so end 10 s after the start of the busiest slot and run back one clip length.
-      end = Math.min(duration || Infinity, s.end, s.peak + 10);
+      end = Math.min(duration || Infinity, s.peak + 10);
       start = Math.max(s.start, end - clipSec);
     }
     if (end - start < 8 || picks.some((p) => start < p.end + 5 && end > p.start - 5)) continue;

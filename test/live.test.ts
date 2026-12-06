@@ -9,7 +9,7 @@ process.env.CLIPSFARM_HOME = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-live-
 process.env.CLIPSFARM_NO_NOTIFY = "1";
 const live = await import("../src/live.js");
 const watch = await import("../src/watch.js");
-import type { ClipJob, HlsSegment, RawInfo, Word } from "../src/core.js";
+import type { ClipJob, ClipResult, HlsSegment, RawInfo, Word } from "../src/core.js";
 import type { LiveDeps, LiveEvent, LiveWord } from "../src/live.js";
 
 const T0 = Date.parse("2026-12-06T18:00:00.000Z");
@@ -297,7 +297,7 @@ interface Said {
  * A fake world: a stream that started at T0, a clock that only moves when the
  * follow sleeps, and a script of what is said and when.
  */
-function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: Said[]; filler?: boolean; pdt?: boolean }) {
+function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: Said[]; filler?: boolean; pdt?: boolean; stall?: { from: number; to: number } }) {
   const lag = o.lagMs ?? 6000;
   let now = o.startNow;
   const jobs: { job: ClipJob; at: number; edge: number }[] = [];
@@ -306,7 +306,9 @@ function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: S
   for (const s of o.speech) s.words.forEach((text, i) => words.push({ start: s.at + i * 400, end: s.at + i * 400 + 350, text }));
   if (o.filler) for (let t = T0; t < T0 + 20 * 60_000; t += 1000) if (!words.some((w) => Math.abs(w.start - t) < 400)) words.push({ start: t, end: t + 300, text: "blah" });
   const edgeAt = (t: number) => {
-    const limit = Math.min(t - lag, o.endsAt ?? Infinity);
+    // A stall: the playlist stays where it was when it began, then moves on again.
+    const at = o.stall && t >= o.stall.from && t < o.stall.to ? o.stall.from : t;
+    const limit = Math.min(at - lag, o.endsAt ?? Infinity);
     return T0 + Math.floor((limit - T0) / 5000) * 5000;
   };
   const playlist = (t: number): HlsSegment[] => {
@@ -327,8 +329,12 @@ function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: S
     formats: [{ format_id: "233", url: "http://fake/audio.m3u8", protocol: "m3u8_native", vcodec: "none", acodec: null, tbr: 50 }],
   } as unknown as RawInfo;
   const events: LiveEvent[] = [];
+  const adopted: RawInfo[] = [];
+  const infoNow = () => (o.endsAt !== undefined && now - lag > o.endsAt + 20_000 ? ({ ...info, is_live: false, live_status: "was_live" } as RawInfo) : info);
   const deps: Partial<LiveDeps> = {
-    getInfo: async () => (o.endsAt !== undefined && now - lag > o.endsAt + 20_000 ? ({ ...info, is_live: false, live_status: "was_live" } as RawInfo) : info),
+    getInfo: async () => infoNow(),
+    peekInfo: async () => infoNow(),
+    adoptInfo: (_url, i) => void adopted.push(i),
     fetchPlaylist: async () => {
       const p = playlist(now);
       if (!p.length) throw new Error("Live playlist is empty.");
@@ -356,7 +362,7 @@ function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: S
     },
     whisperReady: () => true,
   };
-  return { deps, jobs, recorded, events, info, clock: () => now };
+  return { deps, jobs, recorded, events, info, adopted, clock: () => now };
 }
 
 test("a whole follow: phrase heard, clip waits for its end to air, inbox item recorded, cooldown respected", async () => {
@@ -424,17 +430,21 @@ test("a follow stops by itself when the stream ends, cutting a clip whose end ne
   assert.ok(end > endsAt - 3000);
 });
 
-/** A cutter that, like the real one, refuses wall-clock times once YouTube has called the stream finished. */
+/** A cutter that, like the real one, refuses wall-clock times once the cached metadata says the stream is finished. */
 function strictAfterEnd(w: ReturnType<typeof world>) {
   let over = false;
   const getInfo: LiveDeps["getInfo"] = async (u, fresh) => {
     const i = await w.deps.getInfo!(u, fresh);
-    if (!i.is_live) over = true;
+    if (!i.is_live && fresh) over = true; // a fresh read replaces the cache
     return i;
+  };
+  const adoptInfo: LiveDeps["adoptInfo"] = (u, i) => {
+    if (!i.is_live) over = true;
+    w.deps.adoptInfo!(u, i);
   };
   const cutClip: LiveDeps["cutClip"] = async (job, dir) =>
     over ? { ok: false, job, error: '"now" and ISO timestamps only apply to live streams; use offsets like "1:23".', elapsedMs: 1 } : w.deps.cutClip!(job, dir);
-  return { getInfo, cutClip };
+  return { getInfo, adoptInfo, cutClip };
 }
 
 test("a phrase just before the stream stops is cut before the end check, shortened with a warning", async () => {
@@ -453,7 +463,6 @@ test("a phrase just before the stream stops is cut before the end check, shorten
 test("a clip that cannot be cut because the stream is over fails loudly and is counted", async () => {
   const endsAt = T0 + 200_000;
   const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 12_000, words: ["Thank", "you", "all", "for", "watching."] }] });
-  const strict = strictAfterEnd(w);
   const events: LiveEvent[] = [];
   const h = await live.followLive({
     url: "u",
@@ -463,7 +472,8 @@ test("a clip that cannot be cut because the stream is over fails loudly and is c
     onEvent: (e) => events.push(e),
     deps: {
       ...w.deps,
-      ...strict,
+      // Once the stream is over its segments are gone and the cutter cannot read them any more.
+      cutClip: async (job) => ({ ok: false, job, error: "HTTP 403", elapsedMs: 1 }),
       // Once the stream is over its playlist answers 403, and the follow asks YouTube again.
       fetchPlaylist: async (url) => {
         if (w.clock() - 6000 > endsAt + 10_000) throw new Error("HTTP 403");
@@ -483,7 +493,7 @@ test("a clip that cannot be cut because the stream is over fails loudly and is c
 
 test("a stalled playlist is the end of the stream after 60 s", async () => {
   const w = world({ startNow: T0 + 150_000, endsAt: T0 + 100_000, lagMs: 6000, speech: [] });
-  const h = await live.followLive({ url: "u", phrases: ["x"], minutes: 30, outDir: "/clips", deps: { ...w.deps, getInfo: async () => w.info } });
+  const h = await live.followLive({ url: "u", phrases: ["x"], minutes: 30, outDir: "/clips", deps: { ...w.deps, getInfo: async () => w.info, peekInfo: async () => w.info } });
   await h.done;
   assert.equal(h.status().reason, "the stream ended");
   assert.ok(w.clock() - (T0 + 150_000) <= 200_000, "gave up soon, not at the 30 minute limit");
@@ -676,6 +686,131 @@ test("stop() waits for an AI look that is still running, and nothing it returns 
   assert.equal(w.jobs.length, 0, "a pick that arrives while stopping makes no clip");
   assert.ok(!events.some((e) => e.type === "ai" || e.type === "trigger"));
   assert.equal(h.status().state, "stopped");
+});
+
+test("a stall that ends on its own keeps a waiting clip whole and says nothing about the stream stopping", async () => {
+  // The playlist is frozen for 40 s (more than the 30 s check) while YouTube still says live, then moves on.
+  const w = world({ startNow: T0 + 130_000, stall: { from: T0 + 160_000, to: T0 + 200_000 }, speech: [{ at: T0 + 144_000, words: ["Breaking", "news", "tonight."] }] });
+  (w.info as { id: string }).id = "stall-resume";
+  const events: LiveEvent[] = [];
+  const h = await live.followLive({ url: "u", phrases: ["breaking news"], minutes: 8, outDir: "/clips", deps: w.deps, onEvent: (e) => events.push(e) });
+  await h.done;
+  assert.equal(h.status().reason, "time is up");
+  assert.equal(w.jobs.length, 1);
+  assert.equal(w.jobs[0].job.end, new Date(T0 + 144_000 + 10_000).toISOString(), "the planned end was kept");
+  assert.ok(Date.parse(w.jobs[0].job.end as string) + 3000 <= w.jobs[0].edge, "cut once its end had aired");
+  assert.deepEqual(h.status().warnings, []);
+  assert.ok(!events.some((e) => /stopped|shortened/.test(e.message)), events.map((e) => e.message).join(" | "));
+  assert.ok(w.adopted.length > 0 && w.adopted.every((i) => i.is_live), "fresh metadata that says live is adopted");
+});
+
+test("a stream that really ended cuts the waiting clip shortened, without ever adopting not-live metadata", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 6000, words: ["Thank", "you", "all."] }] });
+  (w.info as { id: string }).id = "really-over";
+  const h = await live.followLive({ url: "u", phrases: ["thank you"], minutes: 30, outDir: "/clips", deps: { ...w.deps, ...strictAfterEnd(w) } });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.equal(w.jobs.length, 1);
+  assert.ok(Date.parse(w.jobs[0].job.end as string) <= endsAt);
+  assert.ok(h.status().warnings.some((x) => /shortened/.test(x) && /stream stopped/.test(x)), h.status().warnings.join(" | "));
+  assert.ok(w.adopted.length > 0 && w.adopted.every((i) => i.is_live), "the cache is never given not-live metadata");
+});
+
+test("a stall that reaches the 60 s limit ends the follow and cuts what is waiting, even when YouTube still says live", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 6000, words: ["Thank", "you", "all."] }] });
+  (w.info as { id: string }).id = "stall-limit";
+  const h = await live.followLive({ url: "u", phrases: ["thank you"], minutes: 30, outDir: "/clips", deps: { ...w.deps, peekInfo: async () => w.info } });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.equal(w.jobs.length, 1);
+  assert.ok(Date.parse(w.jobs[0].job.end as string) <= endsAt);
+  assert.ok(h.status().warnings.some((x) => /shortened/.test(x)), h.status().warnings.join(" | "));
+  assert.equal(h.status().failed, 0);
+});
+
+for (const kind of ["rejects", "returns late"] as const) {
+  test(`stop() cancels a running AI look (${kind}) at once; it is no failure and plans nothing`, async () => {
+    const w = world({ startNow: T0 + 130_000, filler: true, speech: [] });
+    (w.info as { id: string }).id = `abort-ai-${kind.replace(" ", "-")}`;
+    let signal: AbortSignal | undefined;
+    let stopAt = 0;
+    let stopped: Promise<void> | undefined;
+    const events: LiveEvent[] = [];
+    let h!: Awaited<ReturnType<typeof live.followLive>>;
+    h = await live.followLive({
+      url: "u",
+      ai: true,
+      minutes: 30,
+      outDir: "/clips",
+      aiEverySec: 120,
+      onEvent: (e) => events.push(e),
+      deps: {
+        ...w.deps,
+        pickAI: async (_t, _s, _d, _c, _n, sig) => {
+          signal = sig;
+          stopAt = w.clock();
+          stopped = h.stop();
+          // Never finishes by itself: only the abort ends it.
+          await new Promise<void>((resolve) => sig!.addEventListener("abort", () => setTimeout(resolve, 5)));
+          if (kind === "rejects") throw new Error("claude was cancelled");
+          const m = { start: 40, end: 75, hook: "Late", description: "d", score: 9 };
+          return { moments: [m], candidates: [m] };
+        },
+      },
+    });
+    await h.done;
+    await stopped;
+    assert.ok(signal, "the picker got a signal");
+    assert.equal(signal!.aborted, true);
+    assert.ok(w.clock() - stopAt < 30_000, `stop took ${(w.clock() - stopAt) / 1000}s of fake time, not the 90 s wait`);
+    assert.equal(w.jobs.length, 0, "nothing the picker returned late planned a clip");
+    assert.deepEqual(h.status().warnings, [], "a cancelled look is not an AI failure");
+    assert.ok(!events.some((e) => e.type === "ai" || e.type === "trigger"));
+    assert.equal(h.status().state, "stopped");
+  });
+}
+
+test("a cut that never finishes does not hold stop() for more than 5 minutes", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: T0 + 150_000, words: ["Breaking", "news", "tonight."] }] });
+  (w.info as { id: string }).id = "hung-cut";
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 4,
+    outDir: "/clips",
+    deps: { ...w.deps, cutClip: () => new Promise<ClipResult>(() => {}) },
+  });
+  await h.done;
+  assert.equal(h.status().state, "stopped");
+  assert.equal(h.status().reason, "time is up");
+  assert.ok(h.status().warnings.some((x) => /1 clip was still being cut when the follow stopped; they may still finish\./.test(x)), h.status().warnings.join(" | "));
+  assert.ok(w.clock() - (T0 + 130_000 + 240_000) >= 295_000 && w.clock() - (T0 + 130_000 + 240_000) < 330_000, `waited ${(w.clock() - (T0 + 370_000)) / 1000}s`);
+});
+
+test("a start that fails after the reservation gives the id back", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [] });
+  (w.info as { id: string }).id = "leaky-start";
+  let calls = 0;
+  await assert.rejects(
+    live.followLive({
+      url: "u",
+      phrases: ["x"],
+      outDir: "/clips",
+      deps: {
+        ...w.deps,
+        now: () => {
+          if (calls++ === 0) throw new Error("clock broke");
+          return w.clock();
+        },
+      },
+    }),
+    /clock broke/,
+  );
+  const again = await live.followLive({ url: "u", phrases: ["x"], minutes: 1, outDir: "/clips", deps: w.deps });
+  assert.equal(again.id, "live-leaky-start");
+  await again.stop();
 });
 
 test("transcribeLiveWindow and formatLiveLines give offsets back from the live edge", async () => {

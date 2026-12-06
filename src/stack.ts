@@ -315,6 +315,35 @@ export function cropOriginAt(plan: CropPlan, t: number): Pt {
   return { x: iv.x + ((iv.x2 ?? iv.x) - iv.x) * f, y: iv.y + ((iv.y2 ?? iv.y) - iv.y) * f };
 }
 
+/** A pan keyframe: a time and the crop's top-left corner then. */
+interface PanKey { t: number; x: number; y: number }
+
+/**
+ * Drops `count` keyframes from the turns, one at a time: always an interior one (never the first or last
+ * of a turn) that lies closest to the straight line, in time, between its two neighbours. So keyframes stay
+ * where the motion starts, stops or turns, and go where the speaker stands still or moves steadily.
+ * Ties go to the earliest. The turns are changed in place.
+ */
+function dropKeyframes(turns: PanKey[][], count: number): void {
+  for (; count > 0; count--) {
+    let best: { turn: PanKey[]; at: number } | undefined;
+    let bestCost = Infinity;
+    for (const turn of turns) {
+      for (let j = 1; j < turn.length - 1; j++) {
+        const [a, k, b] = [turn[j - 1], turn[j], turn[j + 1]];
+        const f = b.t > a.t ? (k.t - a.t) / (b.t - a.t) : 0;
+        const cost = Math.hypot(k.x - (a.x + (b.x - a.x) * f), k.y - (a.y + (b.y - a.y) * f));
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = { turn, at: j };
+        }
+      }
+    }
+    if (!best) return;
+    best.turn.splice(best.at, 1);
+  }
+}
+
 /** Turns detections into a crop plan, or undefined when no usable face was found anywhere. */
 export function planCrop(input: PlanInput): CropPlan | undefined {
   const { srcW, srcH, duration, panelAspect } = input;
@@ -344,15 +373,22 @@ export function planCrop(input: PlanInput): CropPlan | undefined {
   let prev = centre;
   // Turns where the speaker really moves are followed with a pan; every other turn keeps one fixed position.
   const panning = raws.map((r) => r.cx !== undefined && r.dets !== undefined && isPanning(r.dets, w, h));
-  const panTime = raws.reduce((n, r, i) => n + (panning[i] ? r.to - r.from : 0), 0);
-  // Keyframes about every second, spaced wider when the clip would otherwise pass the interval limit.
-  const spare = MAX_INTERVALS - raws.length;
-  const spacing = spare > 0 ? Math.max(PAN_KEY_SPACING, panTime / spare) : Infinity;
+  // Every panning turn gets keyframes about every second. When that would pass the interval limit, the
+  // keyframes that matter least are dropped (see dropKeyframes), so the ones where the motion starts and stops stay.
+  const turnKeys = new Map<number, PanKey[]>();
+  raws.forEach((r, i) => {
+    if (!panning[i]) return;
+    const n = Math.max(1, Math.floor((r.to - r.from) / PAN_KEY_SPACING));
+    turnKeys.set(i, panKeyframes(r.dets!, r.from, r.to, n, w).map((k) => ({ ...k, ...cropOrigin(k.x, k.y, w, h, srcW, srcH) })));
+  });
+  let total = raws.length;
+  for (const keys of turnKeys.values()) total += keys.length - 2;
+  dropKeyframes([...turnKeys.values()], total - MAX_INTERVALS);
   const intervals: CropInterval[] = [];
   raws.forEach((r, i) => {
-    if (panning[i]) {
-      const n = Math.max(1, Math.floor((r.to - r.from) / spacing));
-      const keys = panKeyframes(r.dets!, r.from, r.to, n, w).map((k) => ({ ...k, ...cropOrigin(k.x, k.y, w, h, srcW, srcH) }));
+    const keys = turnKeys.get(i);
+    if (keys) {
+      const n = keys.length - 1;
       for (let j = 0; j < n; j++) {
         const [a, b] = [keys[j], keys[j + 1]];
         const iv: CropInterval = { from: a.t, to: b.t, x: a.x, y: a.y };

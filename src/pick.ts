@@ -8,7 +8,7 @@
  * them harshly, and anything under MIN_SCORE is dropped: a boring clip is
  * worse than no clip.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { formatTime, resolveCommand, type TranscriptSegment, type Word } from "./core.js";
 
 export interface Moment {
@@ -58,32 +58,61 @@ export function hasClaudeCli(): Promise<boolean> {
   return claudeAvailable;
 }
 
-function runClaude(prompt: string, timeoutMs: number): Promise<string> {
+/** Starts the `claude -p` child. The default for runClaude; tests pass a stand-in. */
+function launchClaude(): ChildProcess {
+  // No tools, no MCP servers, no saved session: a single pure-text answer.
+  // npm installs `claude` as a .cmd shim on Windows, which Node can only launch via a shell.
+  // All args are constants (the prompt goes over stdin), so the shell is safe here.
+  const bin = resolveCommand("claude") ?? "claude";
+  const shell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+  return spawn(
+    shell ? `"${bin}"` : bin,
+    ["-p", "--output-format", "json", "--tools", shell ? '""' : "", "--strict-mcp-config", "--no-session-persistence"],
+    { stdio: ["pipe", "pipe", "pipe"], shell },
+  );
+}
+
+/** Seconds a cancelled child gets to exit after SIGTERM before it is killed outright. */
+const KILL_AFTER_MS = 5000;
+
+/**
+ * Runs one prompt through `claude -p`. When `signal` aborts, the child is stopped (SIGTERM, then
+ * SIGKILL if it is still there 5 s later) and the promise rejects at once with "cancelled".
+ * An already-aborted signal never starts a child. `launch` is for tests.
+ */
+export function runClaude(prompt: string, timeoutMs: number, signal?: AbortSignal, launch: () => ChildProcess = launchClaude): Promise<string> {
   return new Promise((resolve, reject) => {
-    // No tools, no MCP servers, no saved session: a single pure-text answer.
-    // npm installs `claude` as a .cmd shim on Windows, which Node can only launch via a shell.
-    // All args are constants (the prompt goes over stdin), so the shell is safe here.
-    const bin = resolveCommand("claude") ?? "claude";
-    const shell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const p = spawn(
-      shell ? `"${bin}"` : bin,
-      ["-p", "--output-format", "json", "--tools", shell ? '""' : "", "--strict-mcp-config", "--no-session-persistence"],
-      { stdio: ["pipe", "pipe", "pipe"], shell },
-    );
+    if (signal?.aborted) return reject(new Error("claude was cancelled before it started"));
+    const p = launch();
     let out = "";
     let err = "";
+    let exited = false;
     const timer = setTimeout(() => {
       p.kill("SIGTERM");
       reject(new Error(`claude timed out after ${timeoutMs / 1000}s`));
     }, timeoutMs);
-    p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
-    p.on("error", (e) => {
+    const onAbort = () => {
       clearTimeout(timer);
+      p.kill("SIGTERM");
+      setTimeout(() => {
+        if (!exited) p.kill("SIGKILL");
+      }, KILL_AFTER_MS).unref();
+      reject(new Error("claude was cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    p.stdout?.on("data", (d) => (out += d));
+    p.stderr?.on("data", (d) => (err += d));
+    p.on("error", (e) => {
+      cleanup();
       reject(e);
     });
     p.on("close", (code) => {
-      clearTimeout(timer);
+      exited = true;
+      cleanup();
       if (code !== 0) return reject(new Error(`claude exited ${code}: ${err.trim().slice(-300)}`));
       try {
         const parsed = JSON.parse(out) as { result?: string; is_error?: boolean };
@@ -93,7 +122,8 @@ function runClaude(prompt: string, timeoutMs: number): Promise<string> {
         resolve(out);
       }
     });
-    p.stdin.end(prompt);
+    p.on("exit", () => (exited = true));
+    p.stdin?.end(prompt);
   });
 }
 
@@ -450,6 +480,7 @@ export async function pickWithAI(
   peaks: number[] = [],
   signals: PromptSignal[] = [],
   taste = "",
+  signal?: AbortSignal,
 ): Promise<AIPicks> {
   // Parts overlap by more than the longest allowed clip, so no clip straddles a seam.
   const chunks = chunkSegments(segs, PROMPT_BUDGET, maxClipSec(clipSec) + 15);
@@ -457,7 +488,7 @@ export async function pickWithAI(
     const lo = chunk[0].start;
     const hi = chunk[chunk.length - 1].end;
     const part = chunks.length > 1 ? { index: i + 1, total: chunks.length } : undefined;
-    return runClaude(buildPickPrompt(title, chunk, duration, count, clipSec, signals.length ? [] : peaks.filter((p) => p >= lo && p <= hi), part, signals.filter((s) => s.end > lo && s.start < hi), taste), 240_000);
+    return runClaude(buildPickPrompt(title, chunk, duration, count, clipSec, signals.length ? [] : peaks.filter((p) => p >= lo && p <= hi), part, signals.filter((s) => s.end > lo && s.start < hi), taste), 240_000, signal);
   };
   const texts: string[] = [];
   for (let i = 0; i < chunks.length; i += 2) texts.push(...(await Promise.all(chunks.slice(i, i + 2).map((c, j) => ask(c, i + j)))));
