@@ -199,7 +199,10 @@ export function resolveCommand(bin: string): string | undefined {
 /** yt-dlp, ffmpeg and ffprobe also count when clipsfarm keeps its own copy (see tools.ts). */
 export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : resolveCommand(bin) !== undefined);
 
-export async function exec(cmd: string, args: string[], timeoutMs?: number): Promise<string> {
+/** After the time limit a process gets SIGTERM; if it has not closed this long later it gets SIGKILL. */
+const KILL_GRACE_MS = 5000;
+
+export async function exec(cmd: string, args: string[], timeoutMs?: number, killGraceMs = KILL_GRACE_MS): Promise<string> {
   // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
   const bin = isToolName(cmd) ? await resolveTool(cmd) : cmd;
   return new Promise((resolve, reject) => {
@@ -208,20 +211,26 @@ export async function exec(cmd: string, args: string[], timeoutMs?: number): Pro
     let err = "";
     let timedOut = false;
     // Optional time limit: the process is killed and the call fails with `timedOut` set.
+    // A process that ignores SIGTERM is killed for good after a grace period, so it cannot hold its queue slot.
+    let killTimer: NodeJS.Timeout | undefined;
     const timer = timeoutMs
       ? setTimeout(() => {
           timedOut = true;
           p.kill();
+          killTimer = setTimeout(() => p.kill("SIGKILL"), killGraceMs);
+          killTimer.unref();
         }, timeoutMs)
       : undefined;
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
     p.on("error", (e) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`));
     });
     p.on("close", (code) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       if (timedOut) return reject(Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs! / 1000)}s`), { timedOut: true }));
       if (code === 0) return resolve(out);
       // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
@@ -495,6 +504,31 @@ export async function createClip(job: ClipJob, outDir: string): Promise<ClipResu
     const shaped = typeof job === "object" && job !== null ? job : ({ start: 0, end: 0 } as ClipJob);
     return { ok: false, job: { ...shaped, url: typeof shaped.url === "string" ? shaped.url : "" }, error: "A clip job must be an object with a string \"url\", plus \"start\" and \"end\".", elapsedMs: 0 };
   }
+  const t0 = Date.now();
+  try {
+    const badField = wrongTypedField(job);
+    if (badField) return { ok: false, job, error: badField, elapsedMs: 0 };
+    return await createClipChecked(job, outDir);
+  } catch (e) {
+    // Safety net: whatever goes wrong inside, a job's outcome is a result, never a rejection.
+    return { ok: false, job, error: e instanceof Error ? e.message : String(e), elapsedMs: Date.now() - t0 };
+  }
+}
+
+/** The error text for the first field of a job that has the wrong type, if any. Which values are allowed is checked elsewhere. */
+function wrongTypedField(job: ClipJob): string | undefined {
+  const j = job as unknown as Record<string, unknown>;
+  for (const k of ["start", "end"]) {
+    if (typeof j[k] !== "string" && typeof j[k] !== "number") return `A clip job's "${k}" must be a string or a number.`;
+  }
+  for (const k of ["label", "title", "description", "accent", "background", "layout", "style"]) {
+    if (j[k] !== undefined && typeof j[k] !== "string") return `A clip job's "${k}" must be a string.`;
+  }
+  if (j.corrections !== undefined && !Array.isArray(j.corrections)) return `A clip job's "corrections" must be an array.`;
+  return undefined;
+}
+
+async function createClipChecked(job: ClipJob, outDir: string): Promise<ClipResult> {
   let r = await cutClip(job, outDir);
   if (!r.ok) return r;
   if (job.description?.trim()) {

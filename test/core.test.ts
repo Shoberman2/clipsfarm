@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createClip, createClips, descriptionText, formatTime, parseTime, type ClipJob } from "../src/core.js";
+import { createClip, createClips, descriptionText, exec, formatTime, parseTime, type ClipJob } from "../src/core.js";
 
 for (const [name, value, message] of [
   ["CLIPSWARM_CONCURRENCY", "0", "a positive integer"],
@@ -224,6 +224,71 @@ test("createClips: jobs that are not shaped like jobs fail one by one and the re
   assert.equal(results[4].ok, false);
   assert.equal(results[4].job.url, "https://youtu.be/x");
   assert.doesNotMatch(results[4].error!, /must be an object/, "a well-formed job still goes through the normal path");
+});
+
+test("createClips: a job with a wrongly typed field fails alone, before anything is downloaded, and the good job still runs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-batch-types-"));
+  const url = "https://youtu.be/x";
+  const bad = [
+    { url, start: 1, end: 5, description: 42 },
+    { url, start: 1, end: 5, title: ["x"] },
+    { url, start: 1, end: 5, label: {} },
+    { url, start: 1, end: 5, accent: 1 },
+    { url, start: 1, end: 5, background: true },
+    { url, start: 1, end: 5, layout: 2 },
+    { url, start: 1, end: 5, style: 3 },
+    { url, start: 1, end: 5, corrections: "open ai" },
+    { url, start: { s: 1 }, end: 5 },
+    { url, start: 1, end: null },
+  ];
+  // The last job is well typed but its end is before its start: refused before any network call.
+  const good = { url, start: 10, end: 5, description: "fine" };
+  const results = await createClips([...bad, good] as unknown as ClipJob[], dir);
+  assert.equal(results.length, bad.length + 1);
+  const names = ["description", "title", "label", "accent", "background", "layout", "style", "corrections", "start", "end"];
+  bad.forEach((_, i) => {
+    assert.equal(results[i].ok, false);
+    assert.match(results[i].error!, new RegExp(`"${names[i]}" must be`));
+    assert.equal(results[i].elapsedMs, 0, "refused before any work");
+  });
+  assert.equal(results[bad.length].ok, false);
+  assert.match(results[bad.length].error!, /must be after/, "the good job went through the normal path");
+});
+
+test("createClip: an exception inside a job becomes a failed result, never a rejection", async () => {
+  // The second read of `style` (inside the cut, after the type guard) throws, standing in for an unexpected bug.
+  let reads = 0;
+  const job = {
+    url: "https://youtu.be/x",
+    start: 0,
+    end: 5,
+    get style() {
+      if (++reads > 1) throw new Error("unexpected failure inside the cut");
+      return "plain";
+    },
+  } as unknown as ClipJob;
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-net-"));
+  const results = await createClips([job, { url: "https://youtu.be/x", start: 10, end: 5 }], dir);
+  assert.equal(results[0].ok, false);
+  assert.equal(results[0].error, "unexpected failure inside the cut");
+  assert.equal(typeof results[0].elapsedMs, "number");
+  assert.match(results[1].error!, /must be after/);
+  reads = 0;
+  const direct = await createClip(job, dir);
+  assert.equal(direct.ok, false);
+});
+
+test("exec: a child that ignores SIGTERM is killed after the grace period and the call fails with timedOut", { skip: process.platform === "win32" }, async () => {
+  const t0 = Date.now();
+  await assert.rejects(
+    exec(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], 300, 150),
+    (e: Error & { timedOut?: boolean }) => e.timedOut === true && /timed out after/.test(e.message),
+  );
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+});
+
+test("exec: a child that finishes in time is not touched by the time limit", async () => {
+  assert.equal(await exec(process.execPath, ["-e", "process.stdout.write('ok')"], 5000, 10), "ok");
 });
 
 test("clipsfarm batch with a null entry prints the null entry as a failure and still runs the next job", () => {
