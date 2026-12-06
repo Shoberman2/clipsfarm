@@ -66,6 +66,12 @@ OpusClip-style apps decide for you what's "viral". clipsfarm gives **your agent*
 npx -y clipsfarm setup     # checks everything, fetches what is missing, offers the caption model (~140MB)
 ```
 
+To run the newest code straight from GitHub, or if npm does not have this version yet, write `github:Shoberman2/clipsfarm` wherever a command says `clipsfarm` after `npx -y`. The first run builds it, which takes about a minute:
+
+```bash
+npx -y github:Shoberman2/clipsfarm setup
+```
+
 clipsfarm needs yt-dlp and ffmpeg, and it gets them itself the first time they are needed (details in [Nothing to install but Node](#nothing-to-install-but-node)). If you already have them, it uses yours:
 
 ```bash
