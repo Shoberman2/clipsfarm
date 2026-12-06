@@ -4,7 +4,8 @@
  * header is cut off or a caption is misspelled.
  */
 import { stat } from "node:fs/promises";
-import { exec, limiter } from "./core.js";
+import { exec, hasCommand, limiter } from "./core.js";
+import { mediaInfo } from "./tools.js";
 
 /** Where in the clip the four frames are taken. */
 export const PREVIEW_POSITIONS = [0.125, 0.375, 0.625, 0.875] as const;
@@ -29,6 +30,12 @@ export function previewArgs(clipPath: string, out: string, durationSec: number, 
 }
 
 async function clipDuration(file: string): Promise<number> {
+  // A machine running on clipsfarm's own ffmpeg has no ffprobe: read the duration from ffmpeg instead.
+  if (!hasCommand("ffprobe")) {
+    const { duration } = await mediaInfo(file);
+    if (!(duration > 0)) throw new Error("couldn't read the clip's duration");
+    return duration;
+  }
   const out = JSON.parse(await exec("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "json", file])) as {
     format: { duration: string };
   };
