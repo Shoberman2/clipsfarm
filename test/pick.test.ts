@@ -195,7 +195,7 @@ test("parsePicks keeps a cleaned post description and the prompt carries its rul
   const p = buildPickPrompt("My Video", segs, 600, 2, 45);
   assert.match(p, /Description rules:/);
   assert.match(p, /under 150 characters/);
-  assert.match(p, /clipswarm adds the credit line itself/);
+  assert.match(p, /clipsfarm adds the credit line itself/);
   assert.match(p, /"description": "<post text>"/);
 });
 
