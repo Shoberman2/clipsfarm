@@ -188,13 +188,13 @@ async function setup() {
   const { existsSync } = await import("node:fs");
   const { mkdir, rename } = await import("node:fs/promises");
   const win = process.platform === "win32";
+  // yt-dlp, ffmpeg and ffprobe: report each, install what is missing, update the managed yt-dlp.
+  const { setupTools } = await import("./tools.js");
+  let missing = !(await setupTools(console.log));
   const checks: [string, string, boolean][] = [
-    ["yt-dlp", win ? "winget install yt-dlp.yt-dlp" : "brew install yt-dlp  |  pip install -U yt-dlp", true],
-    ["ffmpeg", win ? "winget install Gyan.FFmpeg" : "brew install ffmpeg  |  sudo apt install ffmpeg", true],
     ["whisper-cli", win ? "download a whisper.cpp release (optional: captions for live streams)" : "brew install whisper-cpp  (optional: captions for live streams)", false],
     ["claude", "npm i -g @anthropic-ai/claude-code  (optional: AI-picked moments for watches)", false],
   ];
-  let missing = false;
   for (const [bin, hint, required] of checks) {
     const ok = hasCommand(bin);
     if (!ok && required) missing = true;

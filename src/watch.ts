@@ -32,7 +32,7 @@ import {
 } from "./core.js";
 import { sanitize, transcribeUrl } from "./viral.js";
 import { hasClaudeCli, MIN_SCORE, pickFromTranscript, pickWithAI, type Moment } from "./pick.js";
-import { configEnv, configuredEnvName } from "./env.js";
+import { configEnv, configuredEnvName, HOME } from "./env.js";
 
 export interface Watch {
   id: string;
@@ -92,10 +92,7 @@ interface State {
 
 // ---------- state ----------
 
-const defaultHome = path.join(os.homedir(), ".clipsfarm");
-const legacyHome = path.join(os.homedir(), ".clipswarm");
-export const HOME = configEnv("CLIPSFARM_HOME") ??
-  (existsSync(path.join(defaultHome, "state.json")) || !existsSync(path.join(legacyHome, "state.json")) ? defaultHome : legacyHome);
+export { HOME };
 const STATE = () => path.join(HOME, "state.json");
 
 /** Default output folder: ~/clipsfarm/<id>, or the former ~/clipswarm/<id> when only that one exists. */
