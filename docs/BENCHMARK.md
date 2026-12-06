@@ -16,6 +16,7 @@ An 8-minute YouTube video became 3 vertical clips with a header and word-by-word
 | Whole video to clips, free picker, `stack` layout | 7 min 0 s | 3 clips (29, 28 and 26 s) | 98.3 s and 112.3 s (two runs) |
 | Whole video up to the AI picker's verdict | 7 min 45 s | no clips: nothing scored 7 out of 10 | 33.7 s |
 | Whole video up to the AI picker's verdict | 7 min 0 s | no clips: nothing scored 7 out of 10 | 40.4 s |
+| Eight chosen cuts in one batch file, [`examples/gallery.json`](../examples/gallery.json) | 5 videos | 8 clips (8 to 30 s, 147 s in all) | 63 s and 59 s (two runs) |
 
 "Whole video to clips" is everything a watch does for one video: read the metadata, get a transcript of the whole video, pick the moments, then download, caption and render each clip. Where the 65.9 seconds went:
 
@@ -26,6 +27,8 @@ An 8-minute YouTube video became 3 vertical clips with a header and word-by-word
 | Transcribe all 8 minutes with whisper.cpp | 7.2 s |
 | Pick 3 moments (transcript heuristic) | under 0.1 s |
 | Download, caption and render 3 clips | 47.9 s |
+
+The batch row is a different job. Its eight cuts are already written in the file, so nothing transcribes a whole video or picks moments: the clips are downloaded, captioned and rendered side by side. Both times are the whole command, start to finish, from a fresh data folder.
 
 The free picker reads the transcript with a heuristic: no AI and no extra requests. The default picker also reads audience signals (1.4 to 1.9 s in these runs) and asks the local Claude Code CLI (13.4 and 15.7 s). In both AI runs it decided that nothing in the video was worth posting, so nothing was rendered. That is what it is for, and it is why those two rows have no clips.
 
@@ -64,6 +67,12 @@ This is not a like-for-like race, and it should not be read as one:
 git clone https://github.com/Shoberman2/clipsfarm && cd clipsfarm
 npm install && npm run build
 node examples/benchmark.mjs "https://www.youtube.com/watch?v=VIDEO_ID" --picker transcript --clips 3 --seconds 30
+```
+
+The batch row is one command in the same folder:
+
+```bash
+time node dist/cli.js batch examples/gallery.json --out clips
 ```
 
 It prints the machine, each step's time and the total. `--picker auto` times the default path (audience signals and the AI picker; that uses your Claude Code account), `--layout stack` times the stack layout. The run uses its own temporary data folder, so it never touches your watches or your taste memory.
