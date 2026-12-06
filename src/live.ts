@@ -643,6 +643,8 @@ export interface FollowStatus {
   clips: string[];
   /** Clips triggered but not finished. */
   pending: number;
+  /** Clips that could not be cut. */
+  failed: number;
   warnings: string[];
 }
 
@@ -734,6 +736,8 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
   let edgeMs = 0;
   let edgeAt = startedAtMs;
   let stopRequested = false;
+  let streamOver = false;
+  let failedClips = 0;
   let stopReason: string | undefined;
   let phase: "listening" | "draining" | "stopped" = "listening";
   let wake: (() => void) | undefined;
@@ -765,6 +769,7 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
     triggers,
     clips: [...madeClips],
     pending: planner.clips.filter((c) => c.state === "waiting" || c.state === "cutting").length,
+    failed: failedClips,
     warnings: [...warnings],
   });
 
@@ -807,8 +812,10 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       }
       if (!r.ok) {
         c.state = "failed";
-        warn(`A clip failed: ${r.error}`);
-        emit({ type: "clip_failed", at: deps.now(), message: `Clip failed (${describe(c)}): ${r.error}` });
+        failedClips++;
+        const why = streamOver ? `the stream ended before the clip could be cut (${r.error})` : r.error;
+        warn(`A clip failed: ${why}`);
+        emit({ type: "clip_failed", at: deps.now(), message: `Clip failed (${describe(c)}): ${why}` });
         return;
       }
       c.state = "done";
@@ -837,15 +844,27 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       emit({ type: "clip", at: finishedAt, message: `Clip ready: ${r.path} (${describe(c)}; ${delaySec}s after it was said)`, path: r.path!, spokenAt, delaySec });
     } catch (e) {
       c.state = "failed";
-      warn(`A clip failed: ${errMsg(e)}`);
-      emit({ type: "clip_failed", at: deps.now(), message: `Clip failed: ${errMsg(e)}` });
+      failedClips++;
+      const why = streamOver ? `the stream ended before the clip could be cut (${errMsg(e)})` : errMsg(e);
+      warn(`A clip failed: ${why}`);
+      emit({ type: "clip_failed", at: deps.now(), message: `Clip failed: ${why}` });
     }
   };
 
   const dispatch = (flush: boolean) => {
+    const waitingEnds = flush ? new Map(planner.clips.filter((c) => c.state === "waiting").map((c) => [c, c.endMs])) : undefined;
     for (const c of planner.takeReady(edgeMs, AIRED_MARGIN_MS, flush)) {
       const p = cut(c).finally(() => inflight.delete(p));
       inflight.add(p);
+    }
+    // Say so when the end of the stream cost a clip some of its length, or all of it.
+    for (const [c, end] of waitingEnds ?? []) {
+      if (c.state === "failed") {
+        failedClips++;
+        const why = "the stream ended before enough of it had aired to cut";
+        warn(`A clip failed: ${why} (${describe(c)})`);
+        emit({ type: "clip_failed", at: deps.now(), message: `Clip failed (${describe(c)}): ${why}` });
+      } else if (c.endMs < end) warn(`A clip was shortened by ${Math.round((end - c.endMs) / 1000)}s because the stream stopped before its end aired (${describe(c)}).`);
     }
   };
 
@@ -965,15 +984,23 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       try {
         const playlist = await readPlaylist();
         let ended = playlist === "ended";
+        if (ended) streamOver = true;
         if (playlist !== "ended") {
           const last = playlist[playlist.length - 1];
           edgeMs = segEnd(last);
           edgeAt = deps.now();
           const still = stall.seen(last.seq, edgeAt);
           if (still >= STALL_CHECK_MS) {
+            // Cut what is waiting while YouTube still describes the stream as live: once it says
+            // otherwise the cutter refuses wall-clock times.
+            if (planner.waiting) {
+              dispatch(true);
+              await Promise.all([...inflight]);
+            }
             const fresh = await deps.getInfo(opts.url, true).catch(() => undefined);
             if (fresh) info = fresh;
             if ((fresh && !isLive(fresh)) || still >= STALL_END_MS) ended = true;
+            if (ended) streamOver = true;
           }
           if (!ended && phase === "listening") await listen(playlist);
         }
