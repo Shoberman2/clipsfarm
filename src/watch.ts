@@ -12,7 +12,7 @@
  * Scheduling is external and stateless: `clipsfarm watch run` runs whatever is
  * due, so launchd, cron, `watch daemon` or an agent loop can all drive it.
  */
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,9 @@ import {
 import { sanitize, transcribeUrl } from "./viral.js";
 import { hasClaudeCli, MIN_SCORE, pickFromTranscript, pickWithAI, type Moment } from "./pick.js";
 import { configEnv, configuredEnvName, HOME } from "./env.js";
+import { withLock } from "./lock.js";
 import { getAudienceSignals, type AudienceSignals, type Signal } from "./signals.js";
+import { addTasteEntries, entriesFromItem, excerptFor, syncViews, tasteSummary } from "./taste.js";
 
 export interface Watch {
   id: string;
@@ -79,6 +81,8 @@ export interface PickRecord {
   why?: string;
   /** What viewers flagged here: comments, chat bursts, most-replayed. */
   evidence?: string;
+  /** The first ~200 characters said in the clip, for the review page. */
+  excerpt?: string;
   /** How the moment was chosen, e.g. "AI (Claude)". */
   method: string;
 }
@@ -134,20 +138,7 @@ async function load(): Promise<State> {
  * server never clobber each other's writes. Locks older than 2 min are stale.
  */
 async function update<T>(fn: (s: State) => T | Promise<T>): Promise<T> {
-  await mkdir(HOME, { recursive: true });
-  const lock = path.join(HOME, "state.lock");
-  for (let i = 0; ; i++) {
-    try {
-      await mkdir(lock);
-      break;
-    } catch {
-      const { mtimeMs } = await stat(lock).catch(() => ({ mtimeMs: 0 }));
-      if (Date.now() - mtimeMs > 120_000) await rm(lock, { recursive: true, force: true });
-      else if (i > 200) throw new Error(`Timed out waiting for ${lock}`);
-      else await new Promise((r) => setTimeout(r, 50));
-    }
-  }
-  try {
+  return withLock(HOME, "state", async () => {
     const state = await load();
     const result = await fn(state);
     // Keep the inbox and seen-lists bounded.
@@ -156,9 +147,7 @@ async function update<T>(fn: (s: State) => T | Promise<T>): Promise<T> {
     await writeFile(STATE() + ".tmp", JSON.stringify(state, null, 2));
     await rename(STATE() + ".tmp", STATE());
     return result;
-  } finally {
-    await rm(lock, { recursive: true, force: true });
-  }
+  });
 }
 
 // ---------- watch management ----------
@@ -421,7 +410,7 @@ async function chooseMomentsRaw(
   if ((picker === "auto" || picker === "ai") && segs.length && (await (deps.hasAI ?? hasClaudeCli)())) {
     try {
       const peakMids = peaks.map((p) => p.start + clipSec * 0.65);
-      const { moments, candidates } = await pickWithAI(info.title, segs, duration, count, clipSec, peakMids, signals);
+      const { moments, candidates } = await pickWithAI(info.title, segs, duration, count, clipSec, peakMids, signals, await tasteSummary().catch(() => ""));
       if (moments.length) return { moments, method: "AI (Claude)", warnings };
       // The AI read the whole video and nothing cleared the bar. Don't fall back to the
       // weaker pickers: they would just clip something boring.
@@ -487,13 +476,32 @@ async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick
   const ok = results.filter((r) => r.ok).map((r) => r.path!);
   const errs = results.filter((r) => !r.ok).map((r) => r.error);
   const summary = moments.map((m) => `${formatTime(m.start)}${m.hook ? ` "${m.hook}"` : ""}${m.evidence ? ` (${m.evidence})` : ""}`).join(", ");
+  const picks = recordPicks(moments, results, method, fallbackHook);
+  for (const p of picks) {
+    const excerpt = excerptFor(segs, p.start, p.end);
+    if (excerpt) p.excerpt = excerpt;
+  }
   return ok.length
-    ? { status: "clipped", clips: ok, picks: recordPicks(moments, results, method, fallbackHook), note: [`Picked by ${method}: ${summary}`, ...warnings, ...errs].join(" | ") }
+    ? { status: "clipped", clips: ok, picks, note: [`Picked by ${method}: ${summary}`, ...warnings, ...errs].join(" | ") }
     : { status: "failed", note: [...errs, ...warnings].join("; ") };
+}
+
+/**
+ * Writes the taste entries (undecided) for the clips of a clipped inbox item.
+ * Call it wherever a clipped item is recorded: watch runs and live follows. Never throws.
+ */
+export async function recordClippedItem(item: InboxItem): Promise<void> {
+  try {
+    await addTasteEntries(entriesFromItem(item));
+  } catch (e) {
+    console.error(`Could not record taste entries: ${(e as Error).message}`);
+  }
 }
 
 /** Runs one watch now: finds new videos, clips them, updates the inbox. */
 export async function runWatch(id: string): Promise<RunReport> {
+  // Keep the view counts of posted clips flowing in, unattended. Failures never stop a run.
+  await syncViews({ limit: 10 }).catch(() => {});
   const state = await load();
   const watch = state.watches.find((w) => w.id === id);
   if (!watch) throw new Error(`No watch "${id}".`);
@@ -592,6 +600,7 @@ export async function runWatch(id: string): Promise<RunReport> {
     if (w) w.lastRunAt = new Date(now).toISOString();
   });
   report.inbox = newItems;
+  for (const item of newItems) await recordClippedItem(item);
   if (report.clipped) await notify(`${report.clipped} new clip${report.clipped > 1 ? "s" : ""} for "${watch.query}"`);
   return report;
 }

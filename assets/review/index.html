@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Review Clips</title>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="review.css">
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <div class="wrap bar">
+    <span class="brand">clipsfarm</span>
+    <button type="button" class="text-btn" id="settings-open" aria-haspopup="dialog">Settings</button>
+  </div>
+</header>
+
+<div class="banner" id="banner" role="status" aria-live="polite" aria-atomic="true"></div>
+
+<main class="wrap page" id="page">
+  <h1 class="page-title">Review Clips</h1>
+  <p class="counts" id="counts"></p>
+  <div class="segmented" role="tablist" aria-label="Clips" id="tabs">
+    <button type="button" role="tab" id="tab-review" data-tab="review" aria-selected="true">To review</button>
+    <button type="button" role="tab" id="tab-keep" data-tab="keep" aria-selected="false" tabindex="-1">Kept</button>
+    <button type="button" role="tab" id="tab-kill" data-tab="kill" aria-selected="false" tabindex="-1">Killed</button>
+  </div>
+  <section id="view" role="tabpanel" aria-labelledby="tab-review"></section>
+</main>
+
+<div class="scrim" id="scrim" hidden>
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-head">
+      <h2 id="sheet-title">Settings</h2>
+      <button type="button" class="text-btn" id="settings-close">Done</button>
+    </div>
+    <div class="field-group">
+      <span class="field-label" id="appearance-label">Appearance</span>
+      <div class="segmented" role="radiogroup" aria-labelledby="appearance-label" id="appearance">
+        <button type="button" role="radio" data-theme-choice="light" aria-checked="true">Light</button>
+        <button type="button" role="radio" data-theme-choice="dark" aria-checked="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="review.js"></script>
+</body>
+</html>

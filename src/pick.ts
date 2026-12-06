@@ -114,6 +114,7 @@ export function buildPickPrompt(
   peaks: number[] = [],
   part?: { index: number; total: number },
   signals: PromptSignal[] = [],
+  taste = "",
 ): string {
   // pickWithAI splits long transcripts into parts first; this only guards direct callers.
   let lines = segs.map(lineOf);
@@ -183,7 +184,7 @@ Description rules:
 - No engagement bait ("follow for more", "comment below", "tag a friend", "like if you agree"), no hashtags, emoji or em dashes, and none of the AI tells above.
 - Don't credit the source; clipsfarm adds the credit line itself.
 
-Transcript (each line starts with its time in seconds; ">>" marks a new speaker; [laughter] and [applause] are sounds):
+${taste.trim() ? `${taste.trim()}\n\n` : ""}Transcript (each line starts with its time in seconds; ">>" marks a new speaker; [laughter] and [applause] are sounds):
 ${lines.join("\n")}
 
 Reply with ONLY a JSON array, no prose:
@@ -443,6 +444,7 @@ export async function pickWithAI(
   clipSec: number,
   peaks: number[] = [],
   signals: PromptSignal[] = [],
+  taste = "",
 ): Promise<AIPicks> {
   // Parts overlap by more than the longest allowed clip, so no clip straddles a seam.
   const chunks = chunkSegments(segs, PROMPT_BUDGET, maxClipSec(clipSec) + 15);
@@ -450,7 +452,7 @@ export async function pickWithAI(
     const lo = chunk[0].start;
     const hi = chunk[chunk.length - 1].end;
     const part = chunks.length > 1 ? { index: i + 1, total: chunks.length } : undefined;
-    return runClaude(buildPickPrompt(title, chunk, duration, count, clipSec, signals.length ? [] : peaks.filter((p) => p >= lo && p <= hi), part, signals.filter((s) => s.end > lo && s.start < hi)), 240_000);
+    return runClaude(buildPickPrompt(title, chunk, duration, count, clipSec, signals.length ? [] : peaks.filter((p) => p >= lo && p <= hi), part, signals.filter((s) => s.end > lo && s.start < hi), taste), 240_000);
   };
   const texts: string[] = [];
   for (let i = 0; i < chunks.length; i += 2) texts.push(...(await Promise.all(chunks.slice(i, i + 2).map((c, j) => ask(c, i + j)))));

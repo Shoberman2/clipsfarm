@@ -19,6 +19,8 @@ Usage:
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
   clipsfarm search <url> <query...>             Find where something is said
   clipsfarm signals <url> [--comments 300]      What viewers flagged: timestamped comments, chat bursts, most replayed
+  clipsfarm review [--port N] [--no-open]       Keep or kill clips on a local page; clipsfarm learns your taste
+  clipsfarm taste [sync]                        What you keep and kill, posted view counts; sync reads the counts now
   clipsfarm mcp [--out dir]                     Start the MCP server (stdio)
   clipsfarm setup                               Download the whisper model for live-stream captions
 
@@ -50,7 +52,7 @@ Negative times on regular videos count back from the end.
 Env: CLIPSFARM_CONCURRENCY (default min(6, cpus)), CLIPSFARM_MAX_CLIP_SEC (default 600)
 Legacy CLIPSWARM_* environment names and the clipswarm command remain supported.`;
 
-const BOOLEAN_FLAGS = new Set(["--ai", "--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview"]);
+const BOOLEAN_FLAGS = new Set(["--ai", "--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview", "--no-open"]);
 
 function parseArgs(argv: string[]) {
   const pos: string[] = [];
@@ -143,6 +145,20 @@ async function main() {
       const { getAudienceSignals, formatSignals } = await import("./signals.js");
       const max = typeof flags.comments === "string" ? Number(flags.comments) : undefined;
       return console.log(formatSignals(await getAudienceSignals(pos[0], { maxComments: max && max > 0 ? max : undefined })));
+    }
+
+    case "review": {
+      const port = typeof flags.port === "string" ? Number(flags.port) : undefined;
+      if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port < 65536)) throw new Error("--port must be a number from 0 to 65535");
+      return (await import("./review.js")).runReview({ port, open: !flags["no-open"] });
+    }
+
+    case "taste": {
+      const t = await import("./taste.js");
+      if (pos[0] === "sync") return console.log(t.formatSync(await t.syncViews({ force: !!flags.force })));
+      if (pos[0] !== undefined) throw new Error('usage: clipsfarm taste [sync]');
+      console.log((await t.tasteSummary()) || "Not enough decisions yet to learn from (needs 3 kept or killed clips). Run: clipsfarm review");
+      return console.log(`\n${t.formatCounts(await t.tasteCounts())}`);
     }
 
     default:
