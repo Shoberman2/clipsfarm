@@ -233,3 +233,14 @@ test("parsePicks keeps well-formed caption fixes and drops bad ones without losi
   const [none] = parsePicks('[{"start": 1, "end": 30}]', 600);
   assert.ok(!("fixes" in none));
 });
+
+test("buildPickPrompt: no taste leaves the prompt as it was, taste adds one section before the transcript", () => {
+  const plain = buildPickPrompt("My Video", segs, 600, 2, 45, [300]);
+  assert.equal(buildPickPrompt("My Video", segs, 600, 2, 45, [300], undefined, [], ""), plain);
+  assert.equal(buildPickPrompt("My Video", segs, 600, 2, 45, [300], undefined, [], "  \n"), plain);
+  const taste = 'What this account keeps and kills (learn the taste; do not copy these hooks):\nKept: "A" (humor)';
+  const withTaste = buildPickPrompt("My Video", segs, 600, 2, 45, [300], undefined, [], taste);
+  assert.equal(withTaste, plain.replace("Transcript (each line", `${taste}\n\nTranscript (each line`));
+  assert.equal(withTaste.split(taste).length, 2);
+  assert.ok(withTaste.indexOf(taste) < withTaste.indexOf("Transcript (each line"));
+});

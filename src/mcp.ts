@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { createClip, formatTime, getTranscript, getVideoInfo, parseTime, searchTranscript, type ClipResult } from "./core.js";
 import { nextPreviews } from "./preview.js";
 import { registerSignalTools } from "./signals.js";
+import { noteRenderedClip, registerTasteTools } from "./taste.js";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${(e as Error).message}` }], isError: true });
@@ -202,6 +203,7 @@ export async function startMcpServer(defaultOutDir: string) {
           createClip(job, dir).then((r) => {
             batch.results[i] = r;
             batch.done++;
+            noteRenderedClip(r);
             if (token !== undefined)
               void extra
                 .sendNotification({
@@ -355,6 +357,7 @@ export async function startMcpServer(defaultOutDir: string) {
   );
 
   registerSignalTools(server, defaultOutDir);
+  registerTasteTools(server, defaultOutDir);
 
   await server.connect(new StdioServerTransport());
 }
