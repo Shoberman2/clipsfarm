@@ -3,6 +3,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClips, formatTime, hasCommand, getTranscript, getVideoInfo, searchTranscript, type ClipJob } from "./core.js";
+import { parseFixes } from "./captions.js";
+import { parseFocus } from "./stack.js";
 import { startMcpServer } from "./mcp.js";
 
 const HELP = `clipsfarm — parallel YouTube clipping for humans and AI agents
@@ -10,23 +12,42 @@ const HELP = `clipsfarm — parallel YouTube clipping for humans and AI agents
 Usage:
   clipsfarm clip <url> <start> <end> [--label name] [--out dir]
       [--viral] [--title "hook text"] [--no-captions] [--accent "#FFE600"] [--background "#000000"|blur]
-      [--vertical] [--precise]
+      [--fix "from=to"]... [--no-autofix] [--no-preview] [--vertical] [--precise]
+      [--layout fit|stack] [--focus left|center|right|x,y]
   clipsfarm batch <jobs.json> [--out dir]       Run many clips concurrently
+  clipsfarm roundup <job.json> [--out dir]      Join moments from several videos into one short (see below)
   clipsfarm info <url>                          Title, duration, chapters
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
   clipsfarm search <url> <query...>             Find where something is said
+  clipsfarm signals <url> [--comments 300]      What viewers flagged: timestamped comments, chat bursts, most replayed
+  clipsfarm review [--port N] [--no-open]       Keep or kill clips on a local page; clipsfarm learns your taste
+  clipsfarm taste [sync]                        What you keep and kill, posted view counts; sync reads the counts now
   clipsfarm mcp [--out dir]                     Start the MCP server (stdio)
-  clipsfarm setup                               Download the whisper model for live-stream captions
+  clipsfarm setup                               Check yt-dlp and ffmpeg, fetch what is missing, download the caption model
+
+Live streams, clipped as they happen (needs whisper.cpp, see setup):
+  clipsfarm live <url> --when "phrase" [--when "another"] [--ai] [--for 60m] [--before 20] [--after 10]
+      [--title "hook text"] [--plain] [--max-clips 20] [--cooldown 90] [--out dir]
+      Listens to a stream that is live now and cuts a clip each time a phrase is said (--when may be repeated or hold
+      comma-separated phrases). --ai also clips strong moments the AI picker finds. Ctrl+C finishes clips already triggered.
 
 Watches (find new videos on a schedule and auto-clip them):
   clipsfarm watch add "<category>" --every 6h [--max-age 72h] [--min-views 1000]
-      [--clips 2] [--seconds 45] [--videos 3] [--picker auto|ai|heatmap|transcript]
+      [--clips 2] [--seconds 45] [--videos 3] [--picker auto|ai|audience|heatmap|transcript]
       [--plain] [--no-auto] [--live] [--name id] [--out dir]
   clipsfarm watch list | remove <id> | run [id] [--force] | inbox [--status s]
   clipsfarm watch install | uninstall | status    Background job (launchd on macOS)
   clipsfarm watch daemon                          Or keep a foreground loop running
 
 jobs.json: [{ "url": "...", "start": "1:23", "end": "1:58", "label": "hook", "vertical": true }, ...]
+  (viral jobs also take "corrections": [{"from": "invidious", "to": "NVIDIA's"}], "autoFix": false, "preview": false,
+   "layout": "stack", "focus": "left" | {"x": 0.3, "y": 0.4})
+roundup job.json: { "title": "one header for all parts", "segments": [{ "url": "...", "start": "0:53", "end": "1:06", "source": "label" }, ...
+  2 to 12 segments, 180s at most], "description": "...", "label": "name", "layout": "stack" } (see examples/roundup.json)
+--layout stack (viral, widescreen videos): the whole frame on top, a close-up of the speaker below it. The close-up finds
+faces by itself; --focus left|center|right|x,y (fractions 0..1 of the frame) aims it by hand instead.
+--fix "open ai=OpenAI" fixes a caption word (repeat the flag, or separate pairs with ";"). Captions are also auto-corrected
+from the video's title and description unless --no-autofix. Each clip gets a <name>.jpg preview strip unless --no-preview.
 
 Live streams: times are relative to now, e.g. \`clipsfarm clip <live-url> -60 now\` = the last minute.
 Negative times on regular videos count back from the end.
@@ -34,7 +55,7 @@ Negative times on regular videos count back from the end.
 Env: CLIPSFARM_CONCURRENCY (default min(6, cpus)), CLIPSFARM_MAX_CLIP_SEC (default 600)
 Legacy CLIPSWARM_* environment names and the clipswarm command remain supported.`;
 
-const BOOLEAN_FLAGS = new Set(["--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force"]);
+const BOOLEAN_FLAGS = new Set(["--ai", "--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview", "--no-open"]);
 
 function parseArgs(argv: string[]) {
   const pos: string[] = [];
@@ -43,16 +64,28 @@ function parseArgs(argv: string[]) {
     const a = argv[i];
     if (a.startsWith("--")) {
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--") && !BOOLEAN_FLAGS.has(a)) flags[a.slice(2)] = argv[++i];
+      if (next !== undefined && !next.startsWith("--") && !BOOLEAN_FLAGS.has(a)) {
+        // --fix may be repeated: keep every value, joined with ";". --when too, joined with a newline.
+        const prev = flags[a.slice(2)];
+        flags[a.slice(2)] =
+          (a === "--fix" || a === "--when") && typeof prev === "string" ? `${prev}${a === "--fix" ? ";" : "\n"}${argv[++i]}` : argv[++i];
+      }
       else flags[a.slice(2)] = true;
     } else pos.push(a);
   }
   return { pos, flags };
 }
 
+function layoutFlag(v: string | undefined): "fit" | "stack" | undefined {
+  if (v === undefined || v === "fit" || v === "stack") return v;
+  throw new Error('--layout must be "fit" or "stack"');
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const { pos, flags } = parseArgs(rest);
+  // "clipsfarm review --help" must print the help, never start the server (or a follow, a watch, a render).
+  if ("help" in flags || rest[0] === "-h") return console.log(HELP);
   const outDir = path.resolve(typeof flags.out === "string" ? flags.out : "clips");
   const lang = typeof flags.lang === "string" ? flags.lang : undefined;
 
@@ -74,6 +107,11 @@ async function main() {
         captions: flags["no-captions"] ? false : undefined,
         background: str("background"),
         accent: str("accent"),
+        corrections: parseFixes(str("fix")),
+        autoFix: flags["no-autofix"] ? false : undefined,
+        preview: flags["no-preview"] ? false : undefined,
+        layout: layoutFlag(str("layout")),
+        focus: parseFocus(str("focus")),
       };
       return report(await createClips([job], outDir), outDir);
     }
@@ -84,8 +122,14 @@ async function main() {
       return report(await createClips(jobs, outDir), outDir);
     }
 
+    case "roundup":
+      return (await import("./roundup.js")).roundupCommand(pos, flags, outDir);
+
     case "setup":
       return setup();
+
+    case "live":
+      return (await import("./live.js")).liveCommand(pos, flags, outDir);
 
     case "watch":
       return watchCmd(pos, flags);
@@ -102,6 +146,27 @@ async function main() {
       for (const h of await searchTranscript(url, q.join(" "), { lang }))
         console.log(`${h.timestamp}  (${formatTime(h.start)}-${formatTime(h.end)})  ${h.text}\n`);
       return;
+    }
+
+    case "signals": {
+      if (!pos[0]) throw new Error("usage: clipsfarm signals <url> [--comments 300]");
+      const { getAudienceSignals, formatSignals } = await import("./signals.js");
+      const max = typeof flags.comments === "string" ? Number(flags.comments) : undefined;
+      return console.log(formatSignals(await getAudienceSignals(pos[0], { maxComments: max && max > 0 ? max : undefined })));
+    }
+
+    case "review": {
+      const port = typeof flags.port === "string" ? Number(flags.port) : undefined;
+      if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port < 65536)) throw new Error("--port must be a number from 0 to 65535");
+      return (await import("./review.js")).runReview({ port, open: !flags["no-open"] });
+    }
+
+    case "taste": {
+      const t = await import("./taste.js");
+      if (pos[0] === "sync") return console.log(t.formatSync(await t.syncViews({ force: !!flags.force })));
+      if (pos[0] !== undefined) throw new Error('usage: clipsfarm taste [sync]');
+      console.log((await t.tasteSummary()) || "Not enough decisions yet to learn from (needs 3 kept or killed clips). Run: clipsfarm review");
+      return console.log(`\n${t.formatCounts(await t.tasteCounts())}`);
     }
 
     default:
@@ -188,13 +253,13 @@ async function setup() {
   const { existsSync } = await import("node:fs");
   const { mkdir, rename } = await import("node:fs/promises");
   const win = process.platform === "win32";
+  // yt-dlp, ffmpeg and ffprobe: report each, install what is missing, update the managed yt-dlp.
+  const { setupTools } = await import("./tools.js");
+  let missing = !(await setupTools(console.log));
   const checks: [string, string, boolean][] = [
-    ["yt-dlp", win ? "winget install yt-dlp.yt-dlp" : "brew install yt-dlp  |  pip install -U yt-dlp", true],
-    ["ffmpeg", win ? "winget install Gyan.FFmpeg" : "brew install ffmpeg  |  sudo apt install ffmpeg", true],
     ["whisper-cli", win ? "download a whisper.cpp release (optional: captions for live streams)" : "brew install whisper-cpp  (optional: captions for live streams)", false],
     ["claude", "npm i -g @anthropic-ai/claude-code  (optional: AI-picked moments for watches)", false],
   ];
-  let missing = false;
   for (const [bin, hint, required] of checks) {
     const ok = hasCommand(bin);
     if (!ok && required) missing = true;
@@ -216,7 +281,12 @@ async function report(results: Awaited<ReturnType<typeof createClips>>, outDir: 
   for (const r of results)
     console.log(
       r.ok
-        ? `✓ ${r.path}  (${(r.elapsedMs / 1000).toFixed(1)}s)${r.warnings ? `\n  ⚠ ${r.warnings.join("\n  ⚠ ")}` : ""}`
+        ? `✓ ${r.path}  (${(r.elapsedMs / 1000).toFixed(1)}s)` +
+          (r.previewPath ? `\n  preview: ${r.previewPath}` : "") +
+          (r.captionFixes?.length
+            ? `\n  caption fixes: ${r.captionFixes.map((f) => `"${f.from}" → "${f.to}"${f.count > 1 ? ` ×${f.count}` : ""} (${f.auto ? "auto" : "yours"})`).join(", ")}`
+            : "") +
+          (r.warnings ? `\n  ⚠ ${r.warnings.join("\n  ⚠ ")}` : "")
         : `✗ ${r.job.url} ${r.job.start}-${r.job.end}: ${r.error}`,
     );
   await writeFile(path.join(outDir, "manifest.json"), JSON.stringify(results, null, 2)).catch(() => {});

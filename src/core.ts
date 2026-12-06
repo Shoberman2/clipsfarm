@@ -1,10 +1,14 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, rename, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { renderViral, transcribeLocal, WHISPER_MODEL } from "./viral.js";
+import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix } from "./captions.js";
+import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
+import { ffmpegLocation, hasTool, healYtdlp, isToolName, resolveTool } from "./tools.js";
+import { parseFocus, type Focus } from "./stack.js";
 
 export interface ClipJob {
   url: string;
@@ -40,6 +44,22 @@ export interface ClipJob {
    * clipsfarm builds from the video's metadata.
    */
   description?: string;
+  /**
+   * Viral only: spelling fixes for the burned-in captions, e.g. {from: "open ai", to: "OpenAI"}.
+   * Case-insensitive whole words; `from` may span several words. They win over `autoFix`.
+   */
+  corrections?: { from: string; to: string }[];
+  /** Viral only: automatically fix names the captions misheard, using the video's title, channel and description. Default true. */
+  autoFix?: boolean;
+  /**
+   * Viral only: "fit" (default) shows the whole frame centred. "stack" shows the whole frame on top
+   * and a close-up of the speaker below it; widescreen videos only, otherwise "fit" is used with a warning.
+   */
+  layout?: "fit" | "stack";
+  /** Viral + stack only: aim the close-up by hand and skip face detection: "left" | "center" | "right" or {x, y} as fractions 0..1 of the frame. */
+  focus?: Focus;
+  /** Write a small `<name>.jpg` strip of 4 frames next to the clip for a quick visual check. Default true. */
+  preview?: boolean;
 }
 
 export interface ClipResult {
@@ -61,6 +81,10 @@ export interface ClipResult {
   videoChannel?: string;
   /** The `.txt` file holding the post description and source credit, when the job had a description. */
   descriptionPath?: string;
+  /** A JPEG strip of 4 frames from the clip, for a quick look at the header and captions. */
+  previewPath?: string;
+  /** Viral: caption words that were rewritten (automatic name fixes and explicit corrections). Re-render with `autoFix: false` or your own `corrections` to veto one. */
+  captionFixes?: { from: string; to: string; count: number; auto: boolean }[];
   /** Non-fatal issues, e.g. captions skipped. */
   warnings?: string[];
 }
@@ -130,22 +154,47 @@ export function formatTime(sec: number): string {
  * asking for ten clips can't launch a hundred yt-dlp processes at once.
  */
 class Semaphore {
-  private queue: (() => void)[] = [];
+  private queue: { grant: () => void }[] = [];
   private active = 0;
   constructor(private readonly max: number) {}
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Runs `fn` when a slot is free. A caller whose `signal` aborts while it still waits is taken out of the
+   * queue and rejects with an AbortError without ever holding a slot; once `fn` runs the signal is its own business.
+   */
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw abortError();
     if (this.active < this.max) this.active++;
     // A releasing job hands its slot straight to us, so `active` never overshoots.
-    else await new Promise<void>((r) => this.queue.push(r));
+    else
+      await new Promise<void>((resolve, reject) => {
+        const waiter = {
+          grant: () => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          },
+        };
+        const onAbort = () => {
+          const i = this.queue.indexOf(waiter);
+          if (i < 0) return; // already handed a slot: run() checks the signal when it resumes
+          this.queue.splice(i, 1);
+          reject(abortError());
+        };
+        this.queue.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
     try {
+      // A slot handed over in the same turn as the abort: the caller is cancelled, so fn never runs and the slot moves on.
+      if (signal?.aborted) throw abortError();
       return await fn();
     } finally {
       const next = this.queue.shift();
-      if (next) next();
+      if (next) next.grant();
       else this.active--;
     }
   }
 }
+
+const abortError = () => Object.assign(new Error("The operation was cancelled"), { name: "AbortError" });
 
 export const limiter = new Semaphore(
   numericEnv(
@@ -172,39 +221,162 @@ export function resolveCommand(bin: string): string | undefined {
   return undefined;
 }
 
-export const hasCommand = (bin: string) => resolveCommand(bin) !== undefined;
+/** yt-dlp, ffmpeg and ffprobe also count when clipsfarm keeps its own copy (see tools.ts). */
+export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : resolveCommand(bin) !== undefined);
 
-export function exec(cmd: string, args: string[]): Promise<string> {
+/** After the time limit a process gets SIGTERM; if it has not closed this long later it gets SIGKILL. */
+const KILL_GRACE_MS = 5000;
+
+/**
+ * Stops a child. On Windows `taskkill /T /F` ends the child and everything it started (npm's `.cmd` shims run
+ * through a shell, and killing only the shell leaves the real program running). Everywhere else it is `p.kill(signal)`.
+ */
+export function killTree(p: ChildProcess, signal?: NodeJS.Signals): void {
+  // A child that never started has no pid, and `kill()` on it can signal this very process: nothing to stop.
+  if (p.pid === undefined) return;
+  if (process.platform === "win32") {
+    try {
+      const k = spawn("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      // taskkill could not be started, or ran and failed (a setup that denies the tree kill): end at least the child itself.
+      k.on("error", () => p.kill());
+      k.on("exit", (code) => {
+        if (code !== 0) p.kill();
+      });
+      return;
+    } catch {
+      /* fall back to killing the child itself */
+    }
+    p.kill();
+  } else p.kill(signal);
+}
+
+/**
+ * Settles as `work` does, except that when `signal` aborts (or already has) while `mayAbandon()` is true it rejects
+ * at once with `makeError()` and leaves `work` running (its later outcome is ignored). When `mayAbandon()` is false
+ * at the abort it keeps waiting for `work`. This is for waits that are shared with other callers and have no child
+ * process of this caller's own, so an abort cannot end them but must not keep the caller, or its queue slot, waiting.
+ */
+export function abandonOnAbort<T>(work: Promise<T>, signal: AbortSignal | undefined, mayAbandon: () => boolean, makeError: () => Error): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (!mayAbandon()) return;
+      signal.removeEventListener("abort", onAbort);
+      reject(makeError());
+    };
+    // Both outcomes are handled here, so work that fails after it was abandoned is not an unhandled rejection.
+    work.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort);
+  });
+}
+
+/**
+ * Runs a program and returns its stdout. A `timeoutMs`, or an abort of `signal`, stops it: SIGTERM, then SIGKILL after
+ * `killGraceMs`, and the call rejects (`timedOut` or `aborted` is set on the error) once the child itself has exited.
+ * An already-aborted signal never spawns.
+ */
+export async function exec(
+  cmd: string,
+  args: string[],
+  timeoutMs?: number,
+  killGraceMs = KILL_GRACE_MS,
+  signal?: AbortSignal,
+): Promise<string> {
+  const cancelled = () => Object.assign(new Error(`${cmd} was cancelled`), { aborted: true });
+  if (signal?.aborted) throw cancelled();
+  // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
+  const bin = isToolName(cmd) ? await abandonOnAbort(resolveTool(cmd), signal, () => true, cancelled) : cmd;
+  if (signal?.aborted) throw cancelled();
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
+    let exited = false;
+    /** Set once we stop the child on purpose (time limit or abort); the call then rejects with this. */
+    let stopping: Error | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    // After the child has exited, settle at once: `close` also waits for every process that inherited its pipes
+    // (yt-dlp starts ffmpeg), so one of those could keep the call, and its queue slot, open.
+    const settleStopped = () => {
+      cleanup();
+      p.stdout.destroy();
+      p.stderr.destroy();
+      reject(stopping);
+    };
+    // A process that ignores SIGTERM is killed for good after a grace period, so it cannot hold its queue slot.
+    const stop = (why: Error) => {
+      if (stopping) return;
+      stopping = why;
+      clearTimeout(timer);
+      if (exited) return settleStopped();
+      if (p.pid === undefined) return; // the spawn failed: the pending `error` event settles the call, and there is nothing to kill
+      killTree(p);
+      killTimer = setTimeout(() => killTree(p, "SIGKILL"), killGraceMs);
+      killTimer.unref();
+    };
+    const timer = timeoutMs
+      ? setTimeout(() => stop(Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`), { timedOut: true })), timeoutMs)
+      : undefined;
+    const onAbort = () => stop(cancelled());
+    signal?.addEventListener("abort", onAbort, { once: true });
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
-    p.on("error", (e) =>
-      reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`)),
-    );
+    p.on("error", (e) => {
+      cleanup();
+      reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`));
+    });
+    p.on("exit", () => {
+      exited = true;
+      if (stopping) settleStopped();
+    });
     p.on("close", (code) => {
+      exited = true;
+      cleanup();
+      if (stopping) return reject(stopping);
       if (code === 0) return resolve(out);
-      let msg = `${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`;
-      // YouTube breaks old yt-dlp versions regularly; this is by far the most common failure.
-      if (cmd === "yt-dlp" && /403|ffmpeg exited|Sign in to confirm|nsig/i.test(err))
-        msg += " — try updating yt-dlp (`yt-dlp -U`, `brew upgrade yt-dlp`, or `pip install -U yt-dlp`).";
-      reject(new Error(msg));
+      // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
+      reject(Object.assign(new Error(`${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`), { stderr: err }));
     });
   });
 }
 
 const RETRIES = numericEnv("CLIPSFARM_RETRIES", 3, (n) => Number.isInteger(n) && n >= 0, "a non-negative integer");
 
-/** YouTube intermittently 403s individual stream requests; a fresh attempt usually succeeds. */
-export async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+/**
+ * YouTube intermittently 403s individual stream requests; a fresh attempt usually succeeds.
+ * Once `signal` has aborted there is no further attempt and no back-off wait: the last error is thrown.
+ */
+export async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
     } catch (e) {
-      if (attempt >= RETRIES) throw e;
-      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt + Math.random() * 500));
+      if (attempt >= RETRIES || signal?.aborted) throw e;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 1000 * 2 ** attempt + Math.random() * 500);
+        signal?.addEventListener("abort", done);
+      });
+      if (signal?.aborted) throw e;
     }
   }
 }
@@ -215,12 +387,31 @@ let jsRuntimeArgs: Promise<string[]> | undefined;
  * yt-dlp needs a JavaScript runtime to download from YouTube and only enables
  * Deno by default. Node is always present when clipsfarm runs, so offer it.
  */
-export function ytdlp(args: string[]): Promise<string> {
-  jsRuntimeArgs ??= exec("yt-dlp", ["--help"]).then(
-    (help) => (help.includes("--js-runtimes") ? ["--js-runtimes", `node:${process.execPath}`] : []),
-    () => [],
+export function ytdlp(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<string> {
+  // YouTube breaks old yt-dlp versions regularly. healYtdlp updates the managed copy and retries once.
+  let children = 0; // this call's yt-dlp processes that are running: exec kills them on abort, and the call waits for that
+  const healed = healYtdlp(
+    () => {
+      jsRuntimeArgs ??= exec("yt-dlp", ["--help"]).then(
+        (help) => (help.includes("--js-runtimes") ? ["--js-runtimes", `node:${process.execPath}`] : []),
+        () => [],
+      );
+      return jsRuntimeArgs.then(async (extra) => {
+        // yt-dlp finds ffmpeg only on PATH: point it at clipsfarm's managed copy when that is the one in use.
+        const ff = await ffmpegLocation(!args.includes("-J") && !args.includes("--flat-playlist"));
+        children++;
+        try {
+          return await exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args], timeoutMs, undefined, signal);
+        } finally {
+          children--;
+        }
+      });
+    },
+    () => (jsRuntimeArgs = undefined), // a different yt-dlp may support different flags
   );
-  return jsRuntimeArgs.then((extra) => exec("yt-dlp", [...extra, ...args]));
+  // The repair and the setup waits are shared and have no child of this call: an abort leaves them at once. The
+  // abandoned repair may retry the closure later, and exec then sees the aborted signal and never spawns.
+  return abandonOnAbort(healed, signal, () => children === 0, () => Object.assign(new Error("yt-dlp was cancelled"), { aborted: true }));
 }
 
 // ---------- video info + transcript ----------
@@ -238,11 +429,15 @@ export interface RawInfo {
   uploader?: string;
   duration: number | null;
   is_live?: boolean;
+  /** True for a finished live stream (its chat replay may exist). */
+  was_live?: boolean;
   live_status?: string;
   formats?: RawFormat[];
   chapters?: { title: string; start_time: number; end_time: number }[] | null;
   subtitles?: Record<string, { ext: string; url: string }[]>;
   automatic_captions?: Record<string, { ext: string; url: string }[]>;
+  description?: string | null;
+  tags?: string[] | null;
 }
 
 interface RawFormat {
@@ -272,6 +467,21 @@ export async function getRawInfo(url: string): Promise<RawInfo> {
   p.catch(() => infoCache.delete(url));
   infoCache.set(url, { at: Date.now(), p });
   return p;
+}
+
+/** Drops the cached metadata for a URL so the next getRawInfo asks YouTube again (expired live stream URLs). */
+export function forgetRawInfo(url: string): void {
+  infoCache.delete(url);
+}
+
+/** Stores metadata read elsewhere as the cached metadata for a URL, as if getRawInfo had just fetched it. */
+export function primeRawInfo(url: string, info: RawInfo): void {
+  infoCache.set(url, { at: Date.now(), p: Promise.resolve(info) });
+}
+
+/** Metadata already fetched for this URL, whatever its age. Never touches the network. */
+function cachedRawInfo(url: string): Promise<RawInfo | undefined> {
+  return (infoCache.get(url)?.p ?? Promise.resolve(undefined)).catch(() => undefined);
 }
 
 export async function getVideoInfo(url: string): Promise<VideoInfo> {
@@ -419,7 +629,7 @@ function isAbsolute(t: string | number): boolean {
   return typeof t === "string" && (/^now$/i.test(t.trim()) || /^\d{4}-\d{2}-\d{2}T/.test(t.trim()));
 }
 
-function checkLength(start: number, end: number, job: ClipJob) {
+export function checkLength(start: number, end: number, job: ClipJob) {
   if (!(end > start)) throw new Error(`end (${job.end}) must be after start (${job.start})`);
   if (end - start > MAX_CLIP_SEC)
     throw new Error(`Clip is ${Math.round(end - start)}s; max is ${MAX_CLIP_SEC}s (set CLIPSFARM_MAX_CLIP_SEC to raise; CLIPSWARM_MAX_CLIP_SEC is still accepted).`);
@@ -431,14 +641,52 @@ function checkLength(start: number, end: number, job: ClipJob) {
  * pull the whole video. Live streams are cut from YouTube's DVR window.
  */
 export async function createClip(job: ClipJob, outDir: string): Promise<ClipResult> {
-  const r = await cutClip(job, outDir);
-  if (!r.ok || !job.description?.trim()) return r;
-  const txt = r.path!.replace(/\.mp4$/, "") + ".txt";
+  // One bad job never sinks a batch: a job that is not even shaped like one is a failed result, not a throw.
+  if (typeof job !== "object" || job === null || typeof job.url !== "string") {
+    const shaped = typeof job === "object" && job !== null ? job : ({ start: 0, end: 0 } as ClipJob);
+    return { ok: false, job: { ...shaped, url: typeof shaped.url === "string" ? shaped.url : "" }, error: "A clip job must be an object with a string \"url\", plus \"start\" and \"end\".", elapsedMs: 0 };
+  }
+  const t0 = Date.now();
   try {
-    await writeFile(txt, descriptionText(job.description, r));
-    return { ...r, descriptionPath: txt };
+    const badField = wrongTypedField(job);
+    if (badField) return { ok: false, job, error: badField, elapsedMs: 0 };
+    return await createClipChecked(job, outDir);
   } catch (e) {
-    return { ...r, warnings: [...(r.warnings ?? []), `Couldn't save the description: ${(e as Error).message}`] };
+    // Safety net: whatever goes wrong inside, a job's outcome is a result, never a rejection.
+    return { ok: false, job, error: e instanceof Error ? e.message : String(e), elapsedMs: Date.now() - t0 };
+  }
+}
+
+/** The error text for the first field of a job that has the wrong type, if any. Which values are allowed is checked elsewhere. */
+function wrongTypedField(job: ClipJob): string | undefined {
+  const j = job as unknown as Record<string, unknown>;
+  for (const k of ["start", "end"]) {
+    if (typeof j[k] !== "string" && typeof j[k] !== "number") return `A clip job's "${k}" must be a string or a number.`;
+  }
+  for (const k of ["label", "title", "description", "accent", "background", "layout", "style"]) {
+    if (j[k] !== undefined && typeof j[k] !== "string") return `A clip job's "${k}" must be a string.`;
+  }
+  if (j.corrections !== undefined && !Array.isArray(j.corrections)) return `A clip job's "corrections" must be an array.`;
+  return undefined;
+}
+
+async function createClipChecked(job: ClipJob, outDir: string): Promise<ClipResult> {
+  let r = await cutClip(job, outDir);
+  if (!r.ok) return r;
+  if (job.description?.trim()) {
+    const txt = r.path!.replace(/\.mp4$/, "") + ".txt";
+    try {
+      await writeFile(txt, descriptionText(job.description, r));
+      r = { ...r, descriptionPath: txt };
+    } catch (e) {
+      r = { ...r, warnings: [...(r.warnings ?? []), `Couldn't save the description: ${(e as Error).message}`] };
+    }
+  }
+  if (job.preview === false) return r;
+  try {
+    return { ...r, previewPath: await makePreview(r.path!, r.durationSec) };
+  } catch (e) {
+    return { ...r, warnings: [...(r.warnings ?? []), `Couldn't make the preview image: ${(e as Error).message}`] };
   }
 }
 
@@ -447,11 +695,16 @@ export async function createClip(job: ClipJob, outDir: string): Promise<ClipResu
  * from the video's metadata, never from the model, so it's always accurate.
  */
 export function descriptionText(description: string, r: Pick<ClipResult, "job" | "videoTitle" | "videoId" | "videoChannel" | "sourceStart" | "live">): string {
+  return `${description.trim()}\n\n${creditLine(r)}\n`;
+}
+
+/** `Source: "<video title>" by <channel> <link>`, the credit line `descriptionText` ends with. */
+export function creditLine(r: Pick<ClipResult, "job" | "videoTitle" | "videoId" | "videoChannel" | "sourceStart" | "live">): string {
   const link = r.videoId
     ? `https://www.youtube.com/watch?v=${r.videoId}${!r.live && r.sourceStart !== undefined ? `&t=${Math.floor(r.sourceStart)}s` : ""}`
     : r.job.url;
   const title = r.videoTitle ? `"${r.videoTitle.replace(/\s+/g, " ").trim()}"` : "the original video";
-  return `${description.trim()}\n\nSource: ${title}${r.videoChannel ? ` by ${r.videoChannel}` : ""} ${link}\n`;
+  return `Source: ${title}${r.videoChannel ? ` by ${r.videoChannel}` : ""} ${link}`;
 }
 
 async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
@@ -543,7 +796,7 @@ function outputPath(job: ClipJob, info: RawInfo, outDir: string, range: string):
 
 // ---------- live streams ----------
 
-interface HlsSegment {
+export interface HlsSegment {
   seq: number;
   /** Seconds from the start of the playlist window. */
   start: number;
@@ -574,10 +827,33 @@ export function parsePlaylist(text: string): HlsSegment[] {
   return segs;
 }
 
-async function fetchPlaylist(url: string): Promise<HlsSegment[]> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
-  const segs = parsePlaylist(await res.text());
+/** Longest a live playlist request may take, body included. */
+const PLAYLIST_TIMEOUT_MS = 30_000;
+
+export async function fetchPlaylist(url: string, signal?: AbortSignal): Promise<HlsSegment[]> {
+  // The 30 s limit and the caller's signal are combined by hand: AbortSignal.any is missing in Node 20.0 to 20.2.
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, PLAYLIST_TIMEOUT_MS);
+  const onAbort = () => ac.abort();
+  if (signal?.aborted) ac.abort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  let text: string;
+  try {
+    const res = await fetch(url, { signal: ac.signal });
+    if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
+    text = await res.text();
+  } catch (e) {
+    if (timedOut && !signal?.aborted) throw new Error(`Live playlist request timed out after ${PLAYLIST_TIMEOUT_MS / 1000} s`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+  const segs = parsePlaylist(text);
   if (!segs.length) throw new Error("Live playlist is empty.");
   return segs;
 }
@@ -621,17 +897,17 @@ function pickLiveFormats(info: RawInfo, maxHeight: number) {
   return { video, audio };
 }
 
-async function downloadSegments(segs: HlsSegment[], file: string): Promise<void> {
+export async function downloadSegments(segs: HlsSegment[], file: string, signal?: AbortSignal): Promise<void> {
   const bufs: Buffer[] = new Array(segs.length);
   let next = 0;
   const worker = async () => {
     while (next < segs.length) {
       const i = next++;
       bufs[i] = await withRetry(async () => {
-        const r = await fetch(segs[i].url);
+        const r = await fetch(segs[i].url, { signal });
         if (!r.ok) throw new Error(`Segment ${segs[i].seq} failed: HTTP ${r.status}`);
         return Buffer.from(await r.arrayBuffer());
-      });
+      }, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(8, segs.length) }, worker));
@@ -706,32 +982,59 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
   };
 }
 
+/** Extras for roundups: the source chip text, joinable audio, and an injectable plain-clip cutter (tests). */
+export interface ViralExtras {
+  /** Text for the source chip, or a function of the cut clip (its channel is known only after the cut). */
+  sourceLabel?: string | ((base: ClipResult) => string | undefined);
+  normalizeAudio?: boolean;
+  cut?: (job: ClipJob, outDir: string) => Promise<ClipResult>;
+}
+
 /**
  * Cuts a plain clip into a temp dir, gets word timings (YouTube captions for
  * VODs, local whisper.cpp for live streams or videos without captions), then
  * renders the 9:16 viral version.
  */
-async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult> {
+export async function createViralClip(job: ClipJob, outDir: string, extras: ViralExtras = {}): Promise<ClipResult> {
   const t0 = Date.now();
   let tmp: string | undefined;
   try {
+    // Fail before downloading anything if the focus value is malformed.
+    const focus = parseFocus(job.focus);
     tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-src-"));
-    const base = await cutClip({ ...job, style: "plain", vertical: false, label: "src", description: undefined }, tmp);
+    const base = await (extras.cut ?? cutClip)({ ...job, style: "plain", vertical: false, label: "src", description: undefined }, tmp);
     if (!base.ok) return { ...base, job, elapsedMs: Date.now() - t0 };
 
     const warnings: string[] = [];
     const lead = base.leadIn ?? 0;
     let words: Word[] | undefined;
+    const captionFixes: CaptionFix[] = [];
     if (job.captions !== false) {
+      // Names from the video's metadata (already fetched for the cut) fix misheard words and prime whisper.
+      const meta = await cachedRawInfo(job.url);
+      const vocabulary =
+        job.autoFix === false
+          ? []
+          : buildVocabulary(meta ?? { title: base.videoTitle, channel: base.videoChannel });
+      // Burned-in captions only: sound tags out, explicit corrections, then automatic name fixes.
+      const clean = (w: Word[] | undefined) => {
+        if (!w) return w;
+        const r = cleanCaptionWords(w, { corrections: job.corrections, autoFix: job.autoFix, vocabulary });
+        captionFixes.push(...r.fixes);
+        return r.words;
+      };
       if (base.sourceStart !== undefined)
-        words = await getWords(job.url, base.sourceStart, base.sourceStart + base.durationSec!).catch(() => undefined);
-      if (!words?.length) words = await limiter.run(() => transcribeLocal(base.path!)).then(
-        // Re-base whisper's timings past any keyframe lead-in that renderViral trims off.
-        (w) => w?.map((x) => ({ ...x, start: x.start - lead, end: x.end - lead })).filter((x) => x.end > 0),
-      ).catch((e) => {
-        warnings.push(`Local transcription failed: ${(e as Error).message}`);
-        return undefined;
-      });
+        words = clean(await getWords(job.url, base.sourceStart, base.sourceStart + base.durationSec!).catch(() => undefined));
+      if (!words?.length) {
+        captionFixes.length = 0;
+        words = await limiter.run(() => transcribeLocal(base.path!, vocabularyPrompt(vocabulary))).then(
+          // Re-base whisper's timings past any keyframe lead-in that renderViral trims off.
+          (w) => clean(w?.map((x) => ({ ...x, start: x.start - lead, end: x.end - lead })).filter((x) => x.end > 0)),
+        ).catch((e) => {
+          warnings.push(`Local transcription failed: ${(e as Error).message}`);
+          return undefined;
+        });
+      }
       const transcribed = words !== undefined;
       if (!words?.length && transcribed && !warnings.length) warnings.push("No speech detected in this clip; rendered without captions.");
       else if (!words?.length && !warnings.length)
@@ -745,15 +1048,20 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
     const name = slug(job.label ?? `${(base.videoTitle ?? "clip").slice(0, 40)}-${at}`);
     const dest = path.resolve(outDir, `${name}_viral.mp4`);
     await mkdir(outDir, { recursive: true });
-    await limiter.run(() =>
+    const rendered = await limiter.run(() =>
       renderViral(base.path!, dest, words, {
         title: job.title ?? base.videoTitle,
         captions: job.captions,
         background: job.background,
         accent: job.accent,
         trimStart: lead,
+        layout: job.layout,
+        focus,
+        sourceLabel: typeof extras.sourceLabel === "function" ? extras.sourceLabel(base) : extras.sourceLabel,
+        normalizeAudio: extras.normalizeAudio,
       }),
     );
+    warnings.push(...rendered.warnings);
     const { size } = await stat(dest);
     const live = base.live?.from
       ? { ...base.live, from: new Date(Date.parse(base.live.from) + lead * 1000).toISOString() }
@@ -768,6 +1076,7 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
       bytes: size,
       elapsedMs: Date.now() - t0,
       ...(warnings.length ? { warnings } : {}),
+      ...(captionFixes.length ? { captionFixes } : {}),
     };
   } catch (e) {
     return { ok: false, job, error: (e as Error).message, elapsedMs: Date.now() - t0 };

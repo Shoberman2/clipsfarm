@@ -6,6 +6,7 @@
  * drawtext/subtitles filters, because many ffmpeg builds (including Homebrew's)
  * ship without libfreetype/libass. This works with any ffmpeg.
  */
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -14,7 +15,12 @@ import { fileURLToPath } from "node:url";
 import opentype from "opentype.js";
 import { Resvg } from "@resvg/resvg-js";
 import { exec, hasCommand, withRetry, ytdlp, type Word } from "./core.js";
+import { mediaInfo } from "./tools.js";
 import { configEnv } from "./env.js";
+import { dropNonSpeech } from "./captions.js";
+import { analyzeClip, cropFilter, focusPlan, planCrop, type CropPlan, type Focus } from "./stack.js";
+
+export { dropNonSpeech };
 
 export interface ViralOptions {
   /** Header hook text. Omit or "" for no header. */
@@ -27,6 +33,25 @@ export interface ViralOptions {
   accent?: string;
   /** Seconds to drop from the start of the source (e.g. a live clip's keyframe lead-in). */
   trimStart?: number;
+  /**
+   * "fit" (default): the whole frame centred on the canvas. "stack": the whole frame on top and a
+   * close-up of the speaker below it (widescreen sources only; falls back to "fit" with a warning).
+   */
+  layout?: "fit" | "stack";
+  /** Stack only: aim the close-up by hand and skip face detection. */
+  focus?: Focus;
+  /** A small chip in the top-left corner of the video frame saying where it comes from (roundups). Unset: nothing is drawn. */
+  sourceLabel?: string;
+  /** Output audio as AAC 48 kHz stereo, with silence when the source has none, so clips can be joined without re-encoding (roundups). */
+  normalizeAudio?: boolean;
+}
+
+/** What `renderViral` did besides writing the file. */
+export interface RenderOutcome {
+  /** The layout that was actually used. */
+  layout: "fit" | "stack";
+  /** Non-fatal problems, e.g. why a requested stack layout fell back to fit. */
+  warnings: string[];
 }
 
 const W = 1080;
@@ -116,6 +141,33 @@ export function renderHeader(title: string): { png: Buffer; height: number } {
   return { png: png(svg), height };
 }
 
+const LABEL_SIZE = 30;
+const LABEL_PAD_X = 16;
+const LABEL_H = 52;
+/** Distance of the source label from the corner of the video frame. */
+export const LABEL_INSET = 20;
+
+/**
+ * The source chip: white text on a rounded, near-black box at 78% opacity.
+ * Wider than `maxW` is cut with an ellipsis. Undefined when nothing drawable is left.
+ */
+export function renderSourceLabel(text: string, maxW: number): { png: Buffer; width: number; height: number } | undefined {
+  let t = sanitize(text);
+  if (!t) return undefined;
+  const avail = Math.max(LABEL_SIZE, maxW - LABEL_PAD_X * 2);
+  if (measure(t, LABEL_SIZE) > avail) {
+    while (t.length > 1 && measure(t + "…", LABEL_SIZE) > avail) t = t.slice(0, -1).trimEnd();
+    t += "…";
+  }
+  const textW = measure(t, LABEL_SIZE);
+  const width = Math.ceil(textW + LABEL_PAD_X * 2);
+  const baseline = (LABEL_H + LABEL_SIZE * 0.7) / 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${LABEL_H}">
+<rect width="${width}" height="${LABEL_H}" rx="12" fill="#0a0a0a" fill-opacity="0.78"/>
+<path d="${pathAt(t, LABEL_PAD_X, baseline, LABEL_SIZE)}" fill="#fff"/></svg>`;
+  return { png: png(svg), width, height: LABEL_H };
+}
+
 const CAPTION_H = 360;
 
 /** One caption frame: the chunk's words, with word `active` highlighted. */
@@ -197,24 +249,6 @@ export function buildCaptionFrames(words: Word[], duration: number): CaptionFram
 
 // ---------- local transcription (whisper.cpp) ----------
 
-/**
- * Removes whisper's non-speech markers, which can span several word tokens:
- * "[BLANK_AUDIO]", "(upbeat" + "music)", "♪♪", ">>".
- */
-export function dropNonSpeech(words: Word[]): Word[] {
-  const out: Word[] = [];
-  let depth = 0;
-  for (const w of words) {
-    const opens = (w.text.match(/[[(]/g) ?? []).length;
-    const closes = (w.text.match(/[\])]/g) ?? []).length;
-    const inside = depth > 0 || opens > 0;
-    depth = Math.max(0, depth + opens - closes);
-    if (inside || !w.text || /^[♪♫\s]+$|^>+$/.test(w.text)) continue; // ">>" = speaker change
-    out.push(w);
-  }
-  return out;
-}
-
 const newWhisperModel = path.join(os.homedir(), ".cache", "clipsfarm", "ggml-base.en.bin");
 const oldWhisperModel = path.join(os.homedir(), ".cache", "clipswarm", "ggml-base.en.bin");
 export const WHISPER_MODEL =
@@ -225,18 +259,51 @@ async function findWhisper(): Promise<string | undefined> {
 }
 
 /**
+ * whisper.cpp arguments for a word-level transcript. `--prompt` alone only
+ * covers the first 30 seconds; with `carryPrompt` (`--carry-initial-prompt`,
+ * whisper.cpp 1.8 and newer) the names are given for the whole clip.
+ */
+export function whisperArgs(model: string, wav: string, outBase: string, prompt?: string, carryPrompt = false): string[] {
+  return [
+    "-m", model, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", outBase, "-np",
+    ...(prompt ? ["--prompt", prompt, ...(carryPrompt ? ["--carry-initial-prompt"] : [])] : []),
+  ];
+}
+
+const carrySupport = new Map<string, Promise<boolean>>();
+
+/** Whether this whisper build knows `--carry-initial-prompt`. Checked once per binary (its `--help`) and remembered. */
+export function whisperSupportsCarry(bin: string): Promise<boolean> {
+  let known = carrySupport.get(bin);
+  if (!known) {
+    known = new Promise<boolean>((resolve) => {
+      let text = "";
+      const p = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "pipe"] });
+      // Help goes to stderr and the exit code varies by build, so read both and ignore the code.
+      p.stdout.on("data", (d) => (text += d));
+      p.stderr.on("data", (d) => (text += d));
+      p.on("error", () => resolve(false));
+      p.on("close", () => resolve(text.includes("--carry-initial-prompt")));
+    });
+    carrySupport.set(bin, known);
+  }
+  return known;
+}
+
+/**
  * Word-level transcript of a local file with whisper.cpp, or undefined if
  * whisper isn't set up. Used for live streams and videos without captions.
  */
-export async function transcribeLocal(videoPath: string): Promise<Word[] | undefined> {
+export async function transcribeLocal(videoPath: string, prompt?: string, signal?: AbortSignal): Promise<Word[] | undefined> {
   const bin = await findWhisper();
   if (!bin || !existsSync(WHISPER_MODEL)) return undefined;
   const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-asr-"));
   try {
     const wav = path.join(tmp, "a.wav");
-    await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav]);
+    await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], undefined, undefined, signal);
     const base = path.join(tmp, "out");
-    await exec(bin, ["-m", WHISPER_MODEL, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", base, "-np"]);
+    // `prompt` (names from the video's metadata) nudges whisper toward the right spellings.
+    await exec(bin, whisperArgs(WHISPER_MODEL, wav, base, prompt, prompt ? await whisperSupportsCarry(bin) : false), undefined, undefined, signal);
     const json = JSON.parse(await readFile(`${base}.json`, "utf8")) as {
       transcription: { offsets: { from: number; to: number }; text: string }[];
     };
@@ -284,6 +351,8 @@ export function videoEncoder(): Promise<string[]> {
 }
 
 async function probe(file: string): Promise<{ width: number; height: number; duration: number; hasAudio: boolean }> {
+  // No ffprobe (clipsfarm does not download it): read the same facts from `ffmpeg -i`.
+  if (!hasCommand("ffprobe")) return mediaInfo(file);
   const out = JSON.parse(
     await exec("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", file]),
   ) as { streams: { codec_type: string; width?: number; height?: number }[]; format: { duration: string } };
@@ -335,8 +404,54 @@ export function computeLayout(width: number, height: number, headerH: number, ca
   return { fgW, fgH, videoX, videoTop, headerY, captionY };
 }
 
+// ---------- stack layout ----------
+
+const STACK_TOP = 100;
+const STACK_SEAM_GAP = 6;
+const STACK_BOTTOM = 60;
+/** Sources narrower than this (width / height) are too tall for a useful second panel. */
+export const STACK_MIN_ASPECT = 1.3;
+const STACK_MIN_CLOSEUP_H = 400;
+
+export interface StackLayout {
+  /** Full-frame panel: always 1080 wide, the whole source scaled. */
+  fgW: number;
+  fgH: number;
+  videoTop: number;
+  headerY: number;
+  /** Close-up panel under the full frame, down to the bottom margin. */
+  closeW: number;
+  closeH: number;
+  closeTop: number;
+  /** Top of the caption strip, centred on the gap between the two panels. */
+  captionY: number;
+}
+
+/**
+ * Places the stacked panels: top margin, header, full frame (1080 wide), a 6 px
+ * gap, then the close-up down to the bottom margin. Undefined when the source is
+ * taller than about 4:3 or the close-up would be too short to be useful.
+ */
+export function computeStackLayout(width: number, height: number, headerH: number, captionH: number): StackLayout | undefined {
+  if (width / height < STACK_MIN_ASPECT) return undefined;
+  const fgH = even((W * height) / width);
+  const videoTop = even(STACK_TOP + (headerH ? headerH + 24 : 0));
+  const closeTop = videoTop + fgH + STACK_SEAM_GAP;
+  const closeH = Math.floor((H - STACK_BOTTOM - closeTop) / 2) * 2;
+  if (closeH < STACK_MIN_CLOSEUP_H) return undefined;
+  const seam = videoTop + fgH + STACK_SEAM_GAP / 2;
+  return { fgW: W, fgH, videoTop, headerY: STACK_TOP, closeW: W, closeH, closeTop, captionY: Math.round(seam - captionH / 2) };
+}
+
 /** Composites a plain clip into the viral 9:16 format. */
-export async function renderViral(src: string, dest: string, words: Word[] | undefined, opts: ViralOptions): Promise<void> {
+export async function renderViral(
+  src: string,
+  dest: string,
+  words: Word[] | undefined,
+  opts: ViralOptions,
+  /** Runs ffmpeg; tests pass a recorder to look at the arguments. */
+  run: typeof exec = exec,
+): Promise<RenderOutcome> {
   const probed = await probe(src);
   const { width, height, hasAudio } = probed;
   const trim = Math.max(0, opts.trimStart ?? 0);
@@ -353,9 +468,55 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       frames.length ? CAPTION_H : 0,
     );
 
+    const warnings: string[] = [];
+    let stack: { layout: StackLayout; plan: CropPlan } | undefined;
+    if (opts.layout === "stack") {
+      const layout = computeStackLayout(width, height, header?.height ?? 0, frames.length ? CAPTION_H : 0);
+      if (!layout)
+        warnings.push(
+          `layout "stack" needs a widescreen video (at least about 4:3); this one is ${width}x${height}, so the normal layout was used.`,
+        );
+      else {
+        const panelAspect = layout.closeW / layout.closeH;
+        let plan: CropPlan | undefined;
+        if (opts.focus) plan = focusPlan(opts.focus, duration, width, height, panelAspect);
+        else {
+          try {
+            const found = await analyzeClip(src, trim, width, height, duration);
+            plan = planCrop({ dets: found.dets, cuts: found.cuts, duration, srcW: width, srcH: height, panelAspect });
+            if (!plan) warnings.push('layout "stack": no face found in this clip, so the normal layout was used. Pass focus ("left", "center", "right" or {x, y}) to aim the close-up by hand.');
+          } catch (e) {
+            warnings.push(`layout "stack": face detection failed (${(e as Error).message}), so the normal layout was used.`);
+          }
+        }
+        if (plan) stack = { layout, plan };
+      }
+    }
+
     const inputs: string[] = [...(trim > 0.01 ? ["-ss", trim.toFixed(3)] : []), "-i", src];
     const filters: string[] = [];
-    if (opts.background === "blur") {
+    if (stack) {
+      const { layout: sl, plan } = stack;
+      const closeUp = `${cropFilter(plan)},scale=${sl.closeW}:${sl.closeH}:flags=lanczos,setsar=1[close]`;
+      if (opts.background === "blur") {
+        filters.push(
+          `[0:v]fps=${FPS},split=3[a][b][c]`,
+          `[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=12,scale=${W}:${H},eq=brightness=-0.2[bg]`,
+          `[b]scale=${sl.fgW}:${sl.fgH}[fg]`,
+          `[bg][fg]overlay=0:${sl.videoTop}[base]`,
+          `[c]${closeUp}`,
+          `[base][close]overlay=0:${sl.closeTop},setsar=1[v0]`,
+        );
+      } else {
+        const color = /^#?[0-9a-f]{6}$/i.test(opts.background ?? "") ? opts.background!.replace("#", "") : "000000";
+        filters.push(
+          `[0:v]fps=${FPS},split=2[a][c]`,
+          `[a]scale=${sl.fgW}:${sl.fgH},setsar=1,pad=${W}:${H}:0:${sl.videoTop}:color=0x${color}[base]`,
+          `[c]${closeUp}`,
+          `[base][close]overlay=0:${sl.closeTop},setsar=1[v0]`,
+        );
+      }
+    } else if (opts.background === "blur") {
       filters.push(
         `[0:v]fps=${FPS},split=2[a][b]`,
         `[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=12,scale=${W}:${H},eq=brightness=-0.2[bg]`,
@@ -372,7 +533,16 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
     if (header) {
       await writeFile(path.join(tmp, "header.png"), header.png);
       inputs.push("-loop", "1", "-i", path.join(tmp, "header.png"));
-      filters.push(`[${last}][${n}:v]overlay=0:${headerY}:shortest=1[v${n}]`);
+      filters.push(`[${last}][${n}:v]overlay=0:${stack ? stack.layout.headerY : headerY}:shortest=1[v${n}]`);
+      last = `v${n++}`;
+    }
+
+    // Roundups: where this part of the video comes from, inset in the corner of the video frame.
+    const chip = opts.sourceLabel ? renderSourceLabel(opts.sourceLabel, Math.round((stack ? stack.layout.fgW : fgW) * 0.6)) : undefined;
+    if (chip) {
+      await writeFile(path.join(tmp, "source.png"), chip.png);
+      inputs.push("-loop", "1", "-i", path.join(tmp, "source.png"));
+      filters.push(`[${last}][${n}:v]overlay=${(stack ? 0 : videoX) + LABEL_INSET}:${(stack ? stack.layout.videoTop : videoTop) + LABEL_INSET}:shortest=1[v${n}]`);
       last = `v${n++}`;
     }
 
@@ -391,16 +561,25 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       list.push("file blank.png", `duration ${Math.max(0.1, duration - t).toFixed(3)}`, "file blank.png");
       await writeFile(path.join(tmp, "captions.txt"), list.join("\n"));
       inputs.push("-f", "concat", "-safe", "0", "-i", path.join(tmp, "captions.txt"));
-      filters.push(`[${n}:v]format=rgba[cap]`, `[${last}][cap]overlay=0:${captionY}:eof_action=pass[v${n}]`);
+      filters.push(`[${n}:v]format=rgba[cap]`, `[${last}][cap]overlay=0:${stack ? stack.layout.captionY : captionY}:eof_action=pass[v${n}]`);
       last = `v${n++}`;
     }
 
     filters.push(`[${last}]format=yuv420p[out]`);
-    await exec("ffmpeg", [
+    // Normalised audio: AAC 48 kHz stereo always, silence when the source has none.
+    let audio = hasAudio ? ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"] : [];
+    if (opts.normalizeAudio) {
+      if (hasAudio) audio.push("-af", "apad", "-ar", "48000", "-ac", "2"); // padded so the audio never ends before the video
+      else {
+        inputs.push("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo");
+        audio = ["-map", `${n}:a`, "-c:a", "aac", "-b:a", "160k"];
+      }
+    }
+    await run("ffmpeg", [
       "-y", "-loglevel", "error",
       ...inputs,
       "-filter_complex", filters.join(";"),
-      "-map", "[out]", ...(hasAudio ? ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"] : []),
+      "-map", "[out]", ...audio,
       ...(await videoEncoder()),
       "-t", duration.toFixed(3),
       "-movflags", "+faststart",
@@ -408,6 +587,7 @@ export async function renderViral(src: string, dest: string, words: Word[] | und
       `${dest}.part.mp4`,
     ]);
     await rename(`${dest}.part.mp4`, dest);
+    return { layout: stack ? "stack" : "fit", warnings };
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
