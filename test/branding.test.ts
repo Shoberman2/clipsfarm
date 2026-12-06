@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const json = (name: string) => JSON.parse(readFileSync(new URL(`../${name}`, import.meta.url), "utf8"));
 
@@ -31,7 +32,7 @@ test("MCP registry and Claude plugin identities use the new name", () => {
 
 // Every remaining "clipswarm" must be a deliberate compatibility reference.
 // A line that mentions the old name has to match one of its file's patterns.
-const ROOT = new URL("../", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ANY = /./;
 const ALLOWED: Record<string, RegExp[]> = {
   "src/env.ts": [ANY], // the legacy-name alias reader
