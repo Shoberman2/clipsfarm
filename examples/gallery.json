@@ -1,0 +1,142 @@
+[
+  {
+    "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg",
+    "start": "2:50",
+    "end": "3:20",
+    "style": "viral",
+    "label": "mars-landing",
+    "title": "The last 20 meters of a Mars landing",
+    "description": "NASA's Perseverance rover on its final descent, with the mission control audio from landing day.",
+    "corrections": [
+      {
+        "from": "sky time",
+        "to": "sky crane"
+      },
+      {
+        "from": "side crane",
+        "to": "sky crane"
+      },
+      {
+        "from": "MRL",
+        "to": "MRO"
+      },
+      {
+        "from": "techno",
+        "to": "Tango"
+      },
+      {
+        "from": "tengo",
+        "to": "Tango"
+      },
+      {
+        "from": "tango confirmed",
+        "to": "Touchdown confirmed"
+      },
+      {
+        "from": "you're seeking",
+        "to": "seeking"
+      },
+      {
+        "from": "stand",
+        "to": "signs"
+      }
+    ]
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+    "start": "1:00",
+    "end": "1:17.6",
+    "style": "viral",
+    "label": "moon-up-close",
+    "title": "Four astronauts try to describe the Moon",
+    "description": "The Artemis II crew, looking out the window on their way around the Moon."
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+    "start": "1:18",
+    "end": "1:30",
+    "style": "viral",
+    "label": "last-message",
+    "background": "blur",
+    "title": "Their last message before the far side",
+    "description": "Artemis II, minutes before the Moon cut off radio contact with Earth."
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+    "start": "0:16",
+    "end": "0:37",
+    "style": "viral",
+    "label": "for-all-humanity",
+    "title": "\"We are going for all humanity\"",
+    "description": "Launch day for Artemis II, the first crew bound for the Moon since 1972.",
+    "corrections": [
+      {
+        "from": "reed",
+        "to": "Reid"
+      },
+      {
+        "from": "read",
+        "to": "Reid"
+      },
+      {
+        "from": "we victor",
+        "to": "Reid, Victor"
+      },
+      {
+        "from": "kristina",
+        "to": "Christina"
+      },
+      {
+        "from": "our family",
+        "to": "our families"
+      },
+      {
+        "from": "engines lift",
+        "to": "Engines lit"
+      },
+      {
+        "from": "artemis 2",
+        "to": "Artemis II"
+      }
+    ]
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=-ShkRfK9ISw",
+    "start": "0:43",
+    "end": "0:52.8",
+    "style": "viral",
+    "label": "closer-to-the-moon",
+    "accent": "#7CC4FF",
+    "title": "Mission control has news for the crew",
+    "description": "A call from Houston to the Artemis II crew, somewhere between Earth and the Moon."
+  },
+  {
+    "url": "https://youtu.be/75-H-i9ctkE",
+    "start": 6,
+    "end": 14.4,
+    "style": "viral",
+    "label": "july-4th-stack",
+    "layout": "stack",
+    "title": "Astronauts celebrate July 4th from 250 miles up",
+    "description": "Three NASA astronauts send a July 4th message from the International Space Station."
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=yuT7iQC-yro",
+    "start": "0:30.9",
+    "end": "0:59.9",
+    "style": "viral",
+    "label": "spaceship-earth",
+    "captions": false,
+    "title": "An astronaut's message from far beyond Earth",
+    "description": "Artemis II pilot Victor Glover, speaking from the Orion spacecraft far from Earth."
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=z-j1uxBmis0",
+    "start": "57:49.5",
+    "end": "58:08.5",
+    "style": "viral",
+    "label": "most-replayed",
+    "title": "The crew is about to break Apollo 13's record",
+    "description": "From NASA's 10-hour Artemis II flyby broadcast. Viewers replayed this part the most."
+  }
+]

@@ -16,12 +16,42 @@
         └─ clipper agent N ─┘     shared queue, cached transcripts, retries
 ```
 
+## What it makes
+
+Ten real clips, all made with the commands in this README. Click one for the version with sound.
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="docs/gallery/mars-landing.mp4"><img src="docs/gallery/mars-landing.gif" width="140" alt="The last 20 meters of a Mars landing, with word-by-word captions"></a><br><sub>Radio call-outs fixed with <code>corrections</code></sub></td>
+<td align="center" valign="top"><a href="docs/gallery/for-all-humanity.mp4"><img src="docs/gallery/for-all-humanity.gif" width="140" alt="Artemis II crew and liftoff under the header We are going for all humanity"></a><br><sub>A quote as the header</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/moon-up-close.mp4"><img src="docs/gallery/moon-up-close.gif" width="140" alt="The Moon seen from Orion while an astronaut describes it"></a><br><sub>The whole frame, never cropped</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/last-message.mp4"><img src="docs/gallery/last-message.gif" width="140" alt="Orion and the Moon with a blurred background behind the video"></a><br><sub><code>background: "blur"</code></sub></td>
+<td align="center" valign="top"><a href="docs/gallery/closer-to-the-moon.mp4"><img src="docs/gallery/closer-to-the-moon.gif" width="140" alt="Astronauts floating in Orion with blue caption highlights"></a><br><sub><code>accent: "#7CC4FF"</code></sub></td>
+</tr>
+<tr>
+<td align="center" valign="top"><a href="docs/gallery/july-4th-stack.mp4"><img src="docs/gallery/july-4th-stack.gif" width="140" alt="Three astronauts on the space station: the whole frame on top and a close-up of the speaker below"></a><br><sub><code>layout: "stack"</code></sub></td>
+<td align="center" valign="top"><a href="docs/gallery/spaceship-earth.mp4"><img src="docs/gallery/spaceship-earth.gif" width="140" alt="An astronaut speaking to the camera, filling the whole phone screen"></a><br><sub>A vertical source fills the screen</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/most-replayed.mp4"><img src="docs/gallery/most-replayed.gif" width="140" alt="NASA broadcast graphics as the crew nears the Apollo 13 distance record"></a><br><sub>The most replayed part of a 10-hour broadcast</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/roundup.mp4"><img src="docs/gallery/roundup.gif" width="140" alt="A rocket lifting off with the label Artemis I, 2022 in the corner"></a><br><sub>A roundup: three videos, one short</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/live-from-orbit.mp4"><img src="docs/gallery/live-from-orbit.gif" width="140" alt="Earth seen from the space station"></a><br><sub>Cut from a live stream, 6 seconds after asking</sub></td>
+</tr>
+</table>
+
+<sub>Eight of them are one batch file, <a href="examples/gallery.json"><code>examples/gallery.json</code></a>. The roundup is <a href="examples/roundup.json"><code>examples/roundup.json</code></a>, and the live one is <code>clipsfarm clip https://www.youtube.com/@NASA/live -15 now --viral --title "Earth from the space station, seconds ago"</code>. Footage: NASA (public domain). No endorsement implied.</sub>
+
 ## Why clipsfarm
 
 OpusClip-style apps decide for you what's "viral". clipsfarm gives **your agent** the tools to decide, then does the production work:
 
 - **Viral format built in**: 1080×1920, a hook header card, the **whole** video frame (never cropped or zoomed), and animated captions that highlight each word as it's spoken. The layout adapts to the source's shape.
 - **YouTube videos *and* live streams**: clip what just happened on a live stream (`start: -60, end: "now"`), or what aired at 8:41pm.
+- **Follows a live stream by itself**: `clipsfarm live <url> --when "interest rates"` listens as the stream airs and cuts a clip each time the phrase is said, or whenever the AI spots a strong moment. See [Follow a live stream](#follow-a-live-stream-and-clip-it-as-things-are-said).
+- **Picks what viewers already flagged**: timestamped comments, bursts of live chat and the most-replayed parts, with the evidence shown next to every pick. See [What viewers already flagged](#what-viewers-already-flagged).
+- **Learns your taste**: keep or kill clips on a small local page. Your decisions, your reasons and the view counts of what you posted steer the next picks. See [It learns what you keep](#it-learns-what-you-keep).
+- **Roundups**: one short from moments in several videos, with a label on each part saying where it comes from. See [Roundups](#roundups-one-short-from-several-videos).
+- **Fills the phone screen without cropping**: `--layout stack` puts a close-up of whoever is speaking under the full frame. See [Stack layout](#stack-layout-the-full-frame-plus-a-close-up-of-the-speaker).
+- **Spells names right, and shows its work**: captions are corrected from the video's own title and description, and every clip comes with a preview strip so the agent that made it can check it. See [Captions that spell names right](#captions-that-spell-names-right).
+- **Nothing to install but Node**: clipsfarm fetches and updates its own yt-dlp and ffmpeg. See [Nothing to install but Node](#nothing-to-install-but-node).
 - **Captions from real word timings**: YouTube's auto-captions for regular videos, and local [whisper.cpp](https://github.com/ggml-org/whisper.cpp) for live streams. Free and offline.
 - **Runs on autopilot**: give it a category and a schedule ("netflix stock, every 6h"), and it finds new videos, has AI pick the moments and write the hooks, and renders the clips in the background.
 - **Built for swarms**: dozens of parallel jobs across many videos and many simultaneous agents, all through one shared queue. Transcripts are fetched once per video, and one bad job never sinks a batch.
@@ -266,11 +296,14 @@ Write a job file. The repo has a working one made from NASA footage, [`examples/
   "description": "Liftoff and touchdown, seen from mission control.",
   "segments": [
     { "url": "https://www.youtube.com/watch?v=mYTvg2abusc", "start": "0:53", "end": "1:06", "source": "Artemis I, 2022" },
-    { "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y", "start": "0:25", "end": "0:37", "source": "Artemis II, 2026" },
-    { "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg", "start": "3:02", "end": "3:18", "source": "Mars 2020" }
+    { "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y", "start": "0:27", "end": "0:37.5", "source": "Artemis II, 2026" },
+    { "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg", "start": "3:02", "end": "3:18", "source": "Mars 2020",
+      "corrections": [{ "from": "tengo", "to": "Tango" }, { "from": "stand", "to": "signs" }] }
   ]
 }
 ```
+
+The file in the repo carries a few more `corrections` per part: mission-control radio is hard for the small whisper model, and a fix is one line.
 
 ```bash
 clipsfarm roundup examples/roundup.json --out clips
@@ -413,6 +446,7 @@ CI runs the test suite (including a real ffmpeg render) on all three.
 - **"Most replayed" data** only appears on videos a few days old, so watches use AI picking first.
 - **Wide videos are small on a phone** in the default layout, because clipsfarm never crops the main frame. This is deliberate: nothing relevant gets cut off. `--layout stack` fills the rest of the screen with a close-up of the speaker.
 - **The stack close-up guesses who is speaking** from mouth movement. It can pick the wrong person when faces are small, turned away or moving a lot. `focus` overrides it.
+- **Small faces need a shot of about 2.5 seconds.** In a wide shot shorter than that, faces under 6% of the frame width are not found, so a fast montage of wide shots is rendered with the normal layout (and a warning says so).
 
 ## Responsible use
 
@@ -428,4 +462,4 @@ Driven by what users ask for. Open an issue.
 
 ## License
 
-MIT. The bundled Montserrat font is under the [SIL Open Font License](assets/fonts/OFL.txt). See [CONTRIBUTING.md](CONTRIBUTING.md) to help out.
+MIT. The bundled Montserrat font is under the [SIL Open Font License](assets/fonts/OFL.txt). Also bundled: the Geist fonts on the review page ([SIL Open Font License](assets/review/fonts/OFL.txt)), the pico face detector cascade ([MIT](assets/pico/LICENSE), Nenad Markuš), a common-words list from SCOWL ([its licence](assets/words/SCOWL-LICENSE.txt)), and a list of common US names built from US Census Bureau and Social Security Administration files (public domain). See [CONTRIBUTING.md](CONTRIBUTING.md) to help out.
