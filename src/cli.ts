@@ -16,12 +16,13 @@ Usage:
   clipsfarm info <url>                          Title, duration, chapters
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
   clipsfarm search <url> <query...>             Find where something is said
+  clipsfarm signals <url> [--comments 300]      What viewers flagged: timestamped comments, chat bursts, most replayed
   clipsfarm mcp [--out dir]                     Start the MCP server (stdio)
   clipsfarm setup                               Download the whisper model for live-stream captions
 
 Watches (find new videos on a schedule and auto-clip them):
   clipsfarm watch add "<category>" --every 6h [--max-age 72h] [--min-views 1000]
-      [--clips 2] [--seconds 45] [--videos 3] [--picker auto|ai|heatmap|transcript]
+      [--clips 2] [--seconds 45] [--videos 3] [--picker auto|ai|audience|heatmap|transcript]
       [--plain] [--no-auto] [--live] [--name id] [--out dir]
   clipsfarm watch list | remove <id> | run [id] [--force] | inbox [--status s]
   clipsfarm watch install | uninstall | status    Background job (launchd on macOS)
@@ -113,6 +114,13 @@ async function main() {
       for (const h of await searchTranscript(url, q.join(" "), { lang }))
         console.log(`${h.timestamp}  (${formatTime(h.start)}-${formatTime(h.end)})  ${h.text}\n`);
       return;
+    }
+
+    case "signals": {
+      if (!pos[0]) throw new Error("usage: clipsfarm signals <url> [--comments 300]");
+      const { getAudienceSignals, formatSignals } = await import("./signals.js");
+      const max = typeof flags.comments === "string" ? Number(flags.comments) : undefined;
+      return console.log(formatSignals(await getAudienceSignals(pos[0], { maxComments: max && max > 0 ? max : undefined })));
     }
 
     default:

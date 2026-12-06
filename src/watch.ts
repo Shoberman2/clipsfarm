@@ -33,6 +33,7 @@ import {
 import { sanitize, transcribeUrl } from "./viral.js";
 import { hasClaudeCli, MIN_SCORE, pickFromTranscript, pickWithAI, type Moment } from "./pick.js";
 import { configEnv, configuredEnvName, HOME } from "./env.js";
+import { getAudienceSignals, type AudienceSignals, type Signal } from "./signals.js";
 
 export interface Watch {
   id: string;
@@ -50,7 +51,7 @@ export interface Watch {
   maxVideosPerRun?: number;
   /** Auto-clip new videos. Default true. Off = inbox only. */
   autoClip?: boolean;
-  /** How to choose moments. Default "auto": AI (Claude Code CLI) → most-replayed → transcript heuristic. */
+  /** How to choose moments. Default "auto": AI (Claude Code CLI) → audience signals → most-replayed → transcript heuristic. */
   picker?: Picker;
   /** Default 2. */
   clipsPerVideo?: number;
@@ -64,6 +65,22 @@ export interface Watch {
   outDir?: string;
   createdAt: string;
   lastRunAt?: string;
+}
+
+/** What was picked for one rendered clip, and why. Lines up with `InboxItem.clips`. */
+export interface PickRecord {
+  path?: string;
+  start: number;
+  end: number;
+  hook?: string;
+  description?: string;
+  score?: number;
+  kind?: string;
+  why?: string;
+  /** What viewers flagged here: comments, chat bursts, most-replayed. */
+  evidence?: string;
+  /** How the moment was chosen, e.g. "AI (Claude)". */
+  method: string;
 }
 
 export type InboxStatus = "clipped" | "needs_agent" | "live" | "failed" | "done" | "dismissed";
@@ -80,6 +97,8 @@ export interface InboxItem {
   foundAt: string;
   status: InboxStatus;
   clips?: string[];
+  /** One entry per clip in `clips`, same order. Absent on items saved before this existed. */
+  picks?: PickRecord[];
   note?: string;
 }
 
@@ -298,19 +317,99 @@ export interface RunReport {
   errors: string[];
 }
 
-export type Picker = "auto" | "ai" | "heatmap" | "transcript";
+export type Picker = "auto" | "ai" | "audience" | "heatmap" | "transcript";
+
+/** The whole signals fetch (comments, chat, replays) gets this long, then the video is picked without it. */
+export const SIGNALS_TIMEOUT_MS = 120_000;
+
+/** Audience signals for a video; undefined when they can't be had in time. Never throws. */
+async function fetchSignals(url: string): Promise<AudienceSignals | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      getAudienceSignals(url),
+      new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), SIGNALS_TIMEOUT_MS))),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The strongest signals as clip windows (at most `count`, not overlapping), edges snapped to caption lines. */
+export function momentsFromSignals(signals: Signal[], segs: TranscriptSegment[], duration: number, count: number, clipSec: number): Moment[] {
+  const picks: Moment[] = [];
+  for (const s of [...signals].sort((a, b) => b.strength - a.strength || a.start - b.start)) {
+    if (picks.length >= count) break;
+    const start = s.start;
+    const end = Math.min(duration || Infinity, start + Math.min(Math.max(s.end - s.start, 15), clipSec));
+    if (end - start < 8 || picks.some((p) => start < p.end + 5 && end > p.start - 5)) continue;
+    picks.push({ ...snapToSentences({ start, end }, segs), why: s.evidence, evidence: s.evidence });
+  }
+  return picks.sort((a, b) => a.start - b.start);
+}
+
+/** Adds `evidence` to each moment from the signals that overlap it (the two strongest, joined). */
+export function attachEvidence(moments: Moment[], signals: Signal[]): Moment[] {
+  return moments.map((m) => {
+    const hits = signals
+      .filter((s) => s.start < m.end && s.end > m.start)
+      .sort((a, b) => b.strength - a.strength)
+      .slice(0, 2)
+      .map((s) => s.evidence);
+    const evidence = [...new Set([...(m.evidence ? [m.evidence] : []), ...hits])].slice(0, 2).join("; ");
+    return evidence ? { ...m, evidence } : m;
+  });
+}
+
+/** One record per clip that rendered, in the order of `clips`. `results` lines up with `moments`. */
+export function recordPicks(
+  moments: Moment[],
+  results: { ok: boolean; path?: string }[],
+  method: string,
+  fallbackHook: string,
+): PickRecord[] {
+  const records: PickRecord[] = [];
+  moments.forEach((m, i) => {
+    if (!results[i]?.ok) return;
+    const r: PickRecord = { path: results[i].path, start: Number(m.start.toFixed(2)), end: Number(m.end.toFixed(2)), hook: m.hook ?? fallbackHook, method };
+    if (m.description) r.description = m.description;
+    if (m.score !== undefined) r.score = m.score;
+    if (m.kind) r.kind = m.kind;
+    if (m.why) r.why = m.why;
+    if (m.evidence) r.evidence = m.evidence;
+    records.push(r);
+  });
+  return records;
+}
 
 /**
  * Picks moments with the best available method:
- *  ai: the local Claude Code CLI reads the transcript, picks moments and writes hooks
- *  heatmap: YouTube's "Most replayed" peaks (only on videos a few days old or more)
+ *  ai: the local Claude Code CLI reads the transcript (and what viewers flagged), picks moments and writes hooks
+ *  audience: the strongest audience signals: timestamped comments, chat bursts, most-replayed peaks
+ *  heatmap: YouTube's "Most replayed" peaks only (videos a few days old or more)
  *  transcript: a free heuristic over the captions
- * "auto" tries them in that order.
+ * "auto" tries ai, audience, heatmap, then transcript. Whatever picks, each moment gets the evidence of
+ * the signals that overlap it.
  */
-async function chooseMoments(
+export async function chooseMoments(
   watch: Watch,
   info: RawInfo,
   segs: TranscriptSegment[],
+  audience?: AudienceSignals,
+  deps: { hasAI?: () => Promise<boolean> } = {},
+): Promise<{ moments: Moment[]; method: string; warnings: string[]; skipped?: string }> {
+  const picked = await chooseMomentsRaw(watch, info, segs, audience?.signals ?? [], deps);
+  return { ...picked, moments: attachEvidence(picked.moments, audience?.signals ?? []) };
+}
+
+async function chooseMomentsRaw(
+  watch: Watch,
+  info: RawInfo,
+  segs: TranscriptSegment[],
+  signals: Signal[],
+  deps: { hasAI?: () => Promise<boolean> },
 ): Promise<{ moments: Moment[]; method: string; warnings: string[]; skipped?: string }> {
   const duration = info.duration ?? 0;
   const count = watch.clipsPerVideo ?? 2;
@@ -319,10 +418,10 @@ async function chooseMoments(
   const warnings: string[] = [];
   const peaks = pickMoments(info.heatmap ?? [], duration, count, clipSec);
 
-  if ((picker === "auto" || picker === "ai") && segs.length && (await hasClaudeCli())) {
+  if ((picker === "auto" || picker === "ai") && segs.length && (await (deps.hasAI ?? hasClaudeCli)())) {
     try {
       const peakMids = peaks.map((p) => p.start + clipSec * 0.65);
-      const { moments, candidates } = await pickWithAI(info.title, segs, duration, count, clipSec, peakMids);
+      const { moments, candidates } = await pickWithAI(info.title, segs, duration, count, clipSec, peakMids, signals);
       if (moments.length) return { moments, method: "AI (Claude)", warnings };
       // The AI read the whole video and nothing cleared the bar. Don't fall back to the
       // weaker pickers: they would just clip something boring.
@@ -334,6 +433,11 @@ async function chooseMoments(
     }
   } else if (picker === "ai") warnings.push(segs.length ? "Claude Code CLI not found." : "No transcript for the AI picker.");
 
+  if (picker === "auto" || picker === "audience") {
+    const moments = momentsFromSignals(signals, segs, duration, count, clipSec);
+    if (moments.length) return { moments, method: "audience signals", warnings };
+    if (picker === "audience") warnings.push("No audience signals for this video.");
+  }
   if ((picker === "auto" || picker === "heatmap") && peaks.length)
     return { moments: peaks.map((p) => snapToSentences(p, segs)), method: "most-replayed peaks", warnings };
   if (picker === "auto" || picker === "transcript") {
@@ -343,7 +447,7 @@ async function chooseMoments(
   return { moments: [], method: "none", warnings };
 }
 
-async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick<InboxItem, "status" | "clips" | "note">> {
+async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick<InboxItem, "status" | "clips" | "picks" | "note">> {
   let transcriptNote = "";
   let segs = await getTranscript(url, "en").catch((e) => {
     transcriptNote = (e as Error).message;
@@ -359,7 +463,8 @@ async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick
     else if (words === undefined && !transcriptNote.includes("Local"))
       transcriptNote += " Install whisper.cpp and run `clipsfarm setup` to transcribe locally when captions are unavailable.";
   }
-  const { moments, method, warnings, skipped } = await chooseMoments(watch, info, segs);
+  const audience = await fetchSignals(url);
+  const { moments, method, warnings, skipped } = await chooseMoments(watch, info, segs, audience);
   if (skipped) return { status: "dismissed", note: [`Not clipped: the AI found no moment worth posting; ${skipped}.`, ...warnings].join(" ") };
   if (!segs.length && transcriptNote) warnings.push(transcriptNote);
   if (!moments.length)
@@ -379,9 +484,9 @@ async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick
   const results = await createClips(jobs, watch.outDir ?? defaultOutDir(watch.id));
   const ok = results.filter((r) => r.ok).map((r) => r.path!);
   const errs = results.filter((r) => !r.ok).map((r) => r.error);
-  const summary = moments.map((m) => `${formatTime(m.start)}${m.hook ? ` "${m.hook}"` : ""}`).join(", ");
+  const summary = moments.map((m) => `${formatTime(m.start)}${m.hook ? ` "${m.hook}"` : ""}${m.evidence ? ` (${m.evidence})` : ""}`).join(", ");
   return ok.length
-    ? { status: "clipped", clips: ok, note: [`Picked by ${method}: ${summary}`, ...warnings, ...errs].join(" | ") }
+    ? { status: "clipped", clips: ok, picks: recordPicks(moments, results, method, fallbackHook), note: [`Picked by ${method}: ${summary}`, ...warnings, ...errs].join(" | ") }
     : { status: "failed", note: [...errs, ...warnings].join("; ") };
 }
 
