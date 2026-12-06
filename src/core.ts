@@ -323,6 +323,11 @@ export async function getRawInfo(url: string): Promise<RawInfo> {
   return p;
 }
 
+/** Drops the cached metadata for a URL so the next getRawInfo asks YouTube again (expired live stream URLs). */
+export function forgetRawInfo(url: string): void {
+  infoCache.delete(url);
+}
+
 /** Metadata already fetched for this URL, whatever its age. Never touches the network. */
 function cachedRawInfo(url: string): Promise<RawInfo | undefined> {
   return (infoCache.get(url)?.p ?? Promise.resolve(undefined)).catch(() => undefined);
@@ -605,7 +610,7 @@ function outputPath(job: ClipJob, info: RawInfo, outDir: string, range: string):
 
 // ---------- live streams ----------
 
-interface HlsSegment {
+export interface HlsSegment {
   seq: number;
   /** Seconds from the start of the playlist window. */
   start: number;
@@ -636,7 +641,7 @@ export function parsePlaylist(text: string): HlsSegment[] {
   return segs;
 }
 
-async function fetchPlaylist(url: string): Promise<HlsSegment[]> {
+export async function fetchPlaylist(url: string): Promise<HlsSegment[]> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
   const segs = parsePlaylist(await res.text());
@@ -683,7 +688,7 @@ function pickLiveFormats(info: RawInfo, maxHeight: number) {
   return { video, audio };
 }
 
-async function downloadSegments(segs: HlsSegment[], file: string): Promise<void> {
+export async function downloadSegments(segs: HlsSegment[], file: string): Promise<void> {
   const bufs: Buffer[] = new Array(segs.length);
   let next = 0;
   const worker = async () => {
