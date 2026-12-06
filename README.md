@@ -66,7 +66,7 @@ OpusClip-style apps decide for you what's "viral". clipsfarm gives **your agent*
 npx -y clipsfarm setup     # checks everything, fetches what is missing, offers the caption model (~140MB)
 ```
 
-To run the newest code straight from GitHub, or if npm does not have this version yet, write `github:Shoberman2/clipsfarm` wherever a command says `clipsfarm` after `npx -y`. The first run builds it, which takes about a minute:
+To run the newest code straight from GitHub, or if npm does not have this version yet, write `github:Shoberman2/clipsfarm` wherever a command says `clipsfarm` after `npx -y`. That fetches and builds the code before each start (about ten seconds), so the npm package is the better choice for everyday use:
 
 ```bash
 npx -y github:Shoberman2/clipsfarm setup
