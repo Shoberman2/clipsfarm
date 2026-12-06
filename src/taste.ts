@@ -118,13 +118,17 @@ export function entriesFromItem(item: InboxItem, now = new Date().toISOString(),
     const preview = previewPathFor(clip);
     if (exists(preview)) e.previewPath = preview;
     e.videoId = item.videoId;
-    e.url = pick ? `${item.url}${item.url.includes("?") ? "&" : "?"}t=${Math.floor(pick.start)}s` : item.url;
+    // A live clip's pick has no position in a finished video, so its link carries no time.
+    const live = source.startsWith("live:");
+    e.url = pick && !live ? `${item.url}${item.url.includes("?") ? "&" : "?"}t=${Math.floor(pick.start)}s` : item.url;
     if (item.channel) e.channel = item.channel;
     e.videoTitle = item.title;
     if (pick) {
-      e.start = pick.start;
-      e.end = pick.end;
-      e.durationSec = Number((pick.end - pick.start).toFixed(1));
+      if (!live) {
+        e.start = pick.start;
+        e.end = pick.end;
+      }
+      if (pick.end > pick.start) e.durationSec = Number((pick.end - pick.start).toFixed(1));
       for (const k of ["hook", "description", "kind", "score", "why", "evidence", "excerpt"] as const) if (pick[k] !== undefined) (e as unknown as Record<string, unknown>)[k] = pick[k];
     }
     return e;

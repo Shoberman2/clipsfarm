@@ -33,7 +33,8 @@ import {
 } from "./core.js";
 import { hasClaudeCli, pickWithAI, type AIPicks, type Moment } from "./pick.js";
 import { transcribeLocal, WHISPER_MODEL } from "./viral.js";
-import { addInboxClip, notify } from "./watch.js";
+import { addInboxClip, notify, type PickRecord } from "./watch.js";
+import { excerptFor } from "./taste.js";
 
 // ---------- settings ----------
 
@@ -472,6 +473,8 @@ export interface RecordedClip {
   channel?: string;
   clip: string;
   note: string;
+  /** What triggered the clip and what is said in it, for the inbox item's `picks` and the review page. */
+  pick?: PickRecord;
 }
 
 export interface LiveDeps {
@@ -529,7 +532,7 @@ export const realDeps: LiveDeps = {
   hasClaude: hasClaudeCli,
   cutClip: createClip,
   record: async (c) => {
-    await addInboxClip({ watchId: c.watchId, videoId: c.videoId, url: c.url, title: c.title, channel: c.channel, foundAt: new Date().toISOString() }, c.clip, c.note);
+    await addInboxClip({ watchId: c.watchId, videoId: c.videoId, url: c.url, title: c.title, channel: c.channel, foundAt: new Date().toISOString() }, c.clip, c.note, c.pick);
     await notify(`New live clip from "${c.title}"`);
   },
   now: () => Date.now(),
@@ -815,8 +818,21 @@ export async function followLive(opts: FollowOptions): Promise<FollowHandle> {
       madeClips.push(r.path!);
       for (const w of r.warnings ?? []) warn(`${path.basename(r.path!)}: ${w}`);
       const note = `${describe(c)}; clip ready ${clock12(finishedAt)}, ${delaySec}s after.`;
+      const said = roll.words.map((w) => ({ start: w.start / 1000, end: w.end / 1000, text: w.text }));
+      const excerpt = excerptFor(said, c.startMs / 1000, c.endMs / 1000);
+      const pick: PickRecord = {
+        path: r.path!,
+        start: 0,
+        end: Number(((c.endMs - c.startMs) / 1000).toFixed(1)),
+        ...(header ? { hook: header } : {}),
+        ...(c.description ? { description: c.description } : {}),
+        ...(c.score !== undefined ? { score: c.score } : {}),
+        why: describe(c),
+        ...(excerpt ? { excerpt } : {}),
+        method: c.triggers.some((t) => t.kind === "ai") ? "AI (Claude), live" : "live phrase",
+      };
       await deps
-        .record({ watchId: `live:${videoId}`, videoId, url: opts.url, title: info.title, channel: info.channel ?? info.uploader, clip: r.path!, note })
+        .record({ watchId: `live:${videoId}`, videoId, url: opts.url, title: info.title, channel: info.channel ?? info.uploader, clip: r.path!, note, pick })
         .catch((e) => warn(`Couldn't write the inbox item: ${errMsg(e)}`));
       emit({ type: "clip", at: finishedAt, message: `Clip ready: ${r.path} (${describe(c)}; ${delaySec}s after it was said)`, path: r.path!, spokenAt, delaySec });
     } catch (e) {

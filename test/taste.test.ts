@@ -56,6 +56,22 @@ test("entriesFromItem makes one undecided entry per clip from the picks, and non
   assert.equal(entriesFromItem({ ...item, picks: undefined }, "n", () => true)[0].previewPath, "/c/one.jpg");
 });
 
+test("entriesFromItem for a live follow keeps the hook and length but no position in the video", () => {
+  const item: InboxItem = {
+    watchId: "live:abc", videoId: "abc", url: "https://www.youtube.com/@chan/live", title: "A Stream", channel: "Chan", foundAt: "x", status: "clipped",
+    clips: ["/c/live-one.mp4"],
+    picks: [{ path: "/c/live-one.mp4", start: 0, end: 30, hook: "I think it should concern everyone", why: 'phrase "i think" said at 04:16:22', excerpt: "so i think it should", method: "live phrase" }],
+  };
+  const [e] = entriesFromItem(item, "2026-12-06T00:00:00.000Z", () => false);
+  assert.equal(e.source, "live:abc");
+  assert.equal(e.hook, "I think it should concern everyone");
+  assert.equal(e.excerpt, "so i think it should");
+  assert.equal(e.durationSec, 30);
+  assert.equal(e.url, "https://www.youtube.com/@chan/live", "a live clip's link carries no time");
+  assert.equal(e.start, undefined);
+  assert.equal(e.end, undefined);
+});
+
 test("the store saves entries once, records decisions, undoes them and tracks posted links", async () => {
   const store = createTasteStore({ home: tmp(), now: () => NOW });
   assert.equal(await store.add([entry(1), entry(2)]), 2);
