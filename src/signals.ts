@@ -62,6 +62,8 @@ export interface SignalOptions {
 export const DEFAULT_MAX_COMMENTS = 300;
 /** Hard limit on the live-chat download. */
 export const CHAT_TIMEOUT_MS = 90_000;
+/** Hard limit on the comments request; shorter than the 2 minutes `fetchSignals` waits. */
+export const COMMENTS_TIMEOUT_MS = 100_000;
 /** Chat replays of videos longer than this are not downloaded. */
 export const CHAT_MAX_DURATION_SEC = 4 * 3600;
 export const MAX_SIGNALS = 12;
@@ -337,17 +339,31 @@ export function combineLeads(leads: Lead[], limit = MAX_SIGNALS): Signal[] {
 
 const defaultRun: YtdlpRunner = (args, timeoutMs) => ytdlp(args, timeoutMs);
 
-async function fetchComments(url: string, maxComments: number, run: YtdlpRunner): Promise<Comment[]> {
+/** The top comments, or undefined when the request timed out (the process is killed, so it frees its slot). */
+async function fetchComments(url: string, maxComments: number, run: YtdlpRunner, warnings: string[]): Promise<Comment[] | undefined> {
   const n = Math.max(1, Math.floor(maxComments));
   const out = await limiter.run(() =>
-    withRetry(() =>
-      run([
-        "--skip-download", "--no-playlist", "--no-warnings", "--write-comments", "-J",
-        "--extractor-args", `youtube:comment_sort=top;max_comments=${n},${n},0,0`,
-        url,
-      ]),
-    ),
+    // A timeout is not retried: it would only burn another 100 s.
+    withRetry(async () => {
+      try {
+        return await run(
+          [
+            "--skip-download", "--no-playlist", "--no-warnings", "--write-comments", "-J",
+            "--extractor-args", `youtube:comment_sort=top;max_comments=${n},${n},0,0`,
+            url,
+          ],
+          COMMENTS_TIMEOUT_MS,
+        );
+      } catch (e) {
+        if ((e as { timedOut?: boolean }).timedOut) return undefined;
+        throw e;
+      }
+    }),
   );
+  if (out === undefined) {
+    warnings.push(`Comments request did not finish in ${COMMENTS_TIMEOUT_MS / 1000}s; skipped comments.`);
+    return undefined;
+  }
   return parseComments(out);
 }
 
@@ -398,7 +414,8 @@ async function collect(url: string, opts: SignalOptions): Promise<AudienceSignal
 
   const commentLeads = async (): Promise<Lead[]> => {
     try {
-      const comments = await fetchComments(url, opts.maxComments ?? DEFAULT_MAX_COMMENTS, run);
+      const comments = await fetchComments(url, opts.maxComments ?? DEFAULT_MAX_COMMENTS, run, warnings);
+      if (!comments) return [];
       const { mentions, timestamped } = commentMentions(comments, duration);
       sources.comments = comments.length;
       sources.timestamped = timestamped;
