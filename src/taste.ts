@@ -12,7 +12,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { limiter, withRetry, ytdlp, type ClipResult, type TranscriptSegment } from "./core.js";
 import { HOME } from "./env.js";
-import { withLock } from "./lock.js";
+import { withLock, writeFileAtomic } from "./lock.js";
 import { previewPathFor } from "./preview.js";
 import type { InboxItem } from "./watch.js";
 
@@ -267,8 +267,7 @@ export function createTasteStore(opts: { home?: string; fetchViews?: (url: strin
         const drop = new Set(undecided.slice(0, undecided.length - MAX_UNDECIDED).map((e) => e.id));
         entries = entries.filter((e) => !drop.has(e.id));
       }
-      await writeFile(file + ".tmp", JSON.stringify({ version: 1, entries }, null, 2));
-      await rename(file + ".tmp", file);
+      await writeFileAtomic(file, JSON.stringify({ version: 1, entries }, null, 2));
       return result;
     });
   }
@@ -422,7 +421,8 @@ export function createTasteStore(opts: { home?: string; fetchViews?: (url: strin
       await update((entries) => {
         for (const r of results) {
           const e = entries.find((x) => x.id === r.e.id);
-          if (!e) continue;
+          // The link changed while we were reading the old one: this count belongs to a link the entry no longer has.
+          if (!e || e.postedUrl !== r.e.postedUrl) continue;
           e.viewsTriedAt = stamp;
           if ("error" in r) report.warnings.push(`${label(r.e)}: could not read the view count (${clip(oneLine(r.error ?? ""), 120)})`);
           else if (r.views === undefined) report.warnings.push(`${label(r.e)}: the page shows no view count`);

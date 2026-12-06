@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createRoundup, joinParts, concatLine, roundupSidecar, startOffsets, validateRoundup, MAX_ROUNDUP_SEC, type RoundupJob } from "../src/roundup.js";
@@ -292,4 +293,35 @@ test("joinParts falls back to a re-encode, with a warning, when the copy join fa
   assert.match(w2[0], /re-encode because the copy-joined video was 1\.00s instead of 3\.00s/);
   assert.ok(existsSync(dest2));
   assert.deepEqual(readdirSync(dir).filter((f) => f.includes(".part") || f.endsWith(".list.txt")), []);
+});
+
+test("joinParts: two joins to the same destination at once each use only their own list and partial file", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-rj-"));
+  const dest = path.join(dir, "same_roundup.mp4");
+  const seen = new Map<string, string>();
+  let waiting = 0;
+  let release!: () => void;
+  const both = new Promise<void>((r) => (release = r));
+  // The fake ffmpeg waits until both joins are running, then reads its own list and writes its output.
+  const run = async (_cmd: string, args: string[]) => {
+    if (++waiting === 2) release();
+    await both;
+    const list = await readFile(args[args.indexOf("-i") + 1], "utf8");
+    const out = args[args.length - 1];
+    seen.set(out, list);
+    writeFileSync(out, list);
+    return { stdout: "", stderr: "" };
+  };
+  const probe = async () => ({ width: 1, height: 1, hasAudio: true, duration: 2 });
+  await Promise.all([
+    joinParts(["/a/one.mp4", "/a/two.mp4"], [1, 1], dest, { run, probe }),
+    joinParts(["/b/three.mp4", "/b/four.mp4"], [1, 1], dest, { run, probe }),
+  ]);
+  const lists = [...seen.values()].sort();
+  assert.equal(seen.size, 2, "each join wrote to its own partial file");
+  assert.match(lists[0], /\/a\/one\.mp4[\s\S]*\/a\/two\.mp4/);
+  assert.doesNotMatch(lists[0], /\/b\//);
+  assert.match(lists[1], /\/b\/three\.mp4[\s\S]*\/b\/four\.mp4/);
+  assert.doesNotMatch(lists[1], /\/a\//);
+  assert.deepEqual(readdirSync(dir), ["same_roundup.mp4"], "no scratch files left behind");
 });

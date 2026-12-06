@@ -250,12 +250,13 @@ test("same-source leads never merge, and only the strongest 12 come back, in tim
 
 // ---------- getAudienceSignals with an injected yt-dlp ----------
 
-function fakeYtdlp(opts: { comments?: object[] | null; chat?: string; failComments?: boolean; chatTimeout?: boolean } = {}) {
+function fakeYtdlp(opts: { comments?: object[] | null; chat?: string; failComments?: boolean; chatTimeout?: boolean; commentsTimeout?: boolean } = {}) {
   const calls: { args: string[]; timeoutMs?: number }[] = [];
   const run = async (args: string[], timeoutMs?: number) => {
     calls.push({ args, timeoutMs });
     if (args.includes("--write-comments")) {
       if (opts.failComments) throw new Error("yt-dlp exited 1: boom");
+      if (opts.commentsTimeout) throw Object.assign(new Error("yt-dlp timed out after 100s"), { timedOut: true });
       return JSON.stringify({ comments: opts.comments ?? null });
     }
     if (args.includes("live_chat")) {
@@ -317,6 +318,17 @@ test("a chat download that times out is skipped with a warning and nothing else 
   assert.equal(r.sources.chatMessages, undefined);
   assert.equal(r.signals.length, 1);
   assert.equal(f.calls.filter((c) => c.args.includes("live_chat")).length, 1, "a timeout is not retried");
+});
+
+test("a comments request gets its own 100 s limit; when it times out it is skipped with a warning and not retried", async () => {
+  const f = fakeYtdlp({ commentsTimeout: true });
+  const r = await s.getAudienceSignals("u", { run: f.run, info: baseInfo({ heatmap: heat(600, { 50: 0.9 }) }) });
+  const asked = f.calls.filter((c) => c.args.includes("--write-comments"));
+  assert.equal(asked.length, 1, "a timeout is not retried");
+  assert.equal(asked[0].timeoutMs, 100_000);
+  assert.deepEqual(r.warnings, ["Comments request did not finish in 100s; skipped comments."]);
+  assert.equal(r.sources.comments, 0);
+  assert.ok(r.signals.length >= 1, "the other sources still come through");
 });
 
 test("a live stream with no chat replay, disabled comments or no heatmap adds nothing and warns about nothing", async () => {

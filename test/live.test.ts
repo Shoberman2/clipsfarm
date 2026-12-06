@@ -424,6 +424,63 @@ test("a follow stops by itself when the stream ends, cutting a clip whose end ne
   assert.ok(end > endsAt - 3000);
 });
 
+/** A cutter that, like the real one, refuses wall-clock times once YouTube has called the stream finished. */
+function strictAfterEnd(w: ReturnType<typeof world>) {
+  let over = false;
+  const getInfo: LiveDeps["getInfo"] = async (u, fresh) => {
+    const i = await w.deps.getInfo!(u, fresh);
+    if (!i.is_live) over = true;
+    return i;
+  };
+  const cutClip: LiveDeps["cutClip"] = async (job, dir) =>
+    over ? { ok: false, job, error: '"now" and ISO timestamps only apply to live streams; use offsets like "1:23".', elapsedMs: 1 } : w.deps.cutClip!(job, dir);
+  return { getInfo, cutClip };
+}
+
+test("a phrase just before the stream stops is cut before the end check, shortened with a warning", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 6000, words: ["Thank", "you", "all."] }] });
+  const h = await live.followLive({ url: "u", phrases: ["thank you"], minutes: 30, outDir: "/clips", deps: { ...w.deps, ...strictAfterEnd(w) } });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.equal(w.jobs.length, 1, "the sign-off became a clip");
+  assert.ok(Date.parse(w.jobs[0].job.end as string) <= endsAt, "clamped to what aired");
+  assert.equal(h.status().clips.length, 1);
+  assert.equal(h.status().failed, 0);
+  assert.ok(h.status().warnings.some((x) => /shortened/.test(x)), h.status().warnings.join(" | "));
+});
+
+test("a clip that cannot be cut because the stream is over fails loudly and is counted", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 12_000, words: ["Thank", "you", "all", "for", "watching."] }] });
+  const strict = strictAfterEnd(w);
+  const events: LiveEvent[] = [];
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["thank you"],
+    minutes: 30,
+    outDir: "/clips",
+    onEvent: (e) => events.push(e),
+    deps: {
+      ...w.deps,
+      ...strict,
+      // Once the stream is over its playlist answers 403, and the follow asks YouTube again.
+      fetchPlaylist: async (url) => {
+        if (w.clock() - 6000 > endsAt + 10_000) throw new Error("HTTP 403");
+        return w.deps.fetchPlaylist!(url);
+      },
+    },
+  });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  const failed = events.filter((e) => e.type === "clip_failed");
+  assert.equal(failed.length, 1);
+  assert.match(failed[0].message, /stream ended before the clip could be cut/);
+  assert.ok(h.status().warnings.some((x) => /stream ended before the clip could be cut/.test(x)));
+  assert.equal(h.status().failed, 1);
+  assert.equal(h.status().clips.length, 0);
+});
+
 test("a stalled playlist is the end of the stream after 60 s", async () => {
   const w = world({ startNow: T0 + 150_000, endsAt: T0 + 100_000, lagMs: 6000, speech: [] });
   const h = await live.followLive({ url: "u", phrases: ["x"], minutes: 30, outDir: "/clips", deps: { ...w.deps, getInfo: async () => w.info } });
@@ -561,6 +618,64 @@ test("start-up checks: needs a phrase or ai, whisper, a live stream; one follow 
   await h.stop();
   assert.equal(h.status().state, "stopped");
   assert.equal(live.listFollows().find((f) => f.id === h.id)?.state, "stopped");
+});
+
+test("two starts for the same stream at the same moment: one wins, the other is told it is already followed", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [] });
+  (w.info as { id: string }).id = "dup-race";
+  const slowClaude = async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    return true;
+  };
+  const start = () => live.followLive({ url: "u", phrases: ["x"], ai: true, minutes: 1, outDir: "/clips", deps: { ...w.deps, hasClaude: slowClaude } });
+  const [a, b] = await Promise.allSettled([start(), start()]);
+  const won = [a, b].filter((r) => r.status === "fulfilled");
+  const lost = [a, b].filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  assert.match(String(lost[0].reason), /Already following/);
+  assert.equal(live.listFollows().filter((f) => f.videoId === "dup-race" && f.state !== "stopped").length, 1);
+  await (won[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof live.followLive>>>).value.stop();
+  // A failed start-up gives its reservation back.
+  await assert.rejects(live.followLive({ url: "u", ai: true, deps: { ...w.deps, hasClaude: async () => false } }), /Claude Code CLI/);
+  const again = await live.followLive({ url: "u", phrases: ["x"], minutes: 1, outDir: "/clips", deps: w.deps });
+  await again.stop();
+});
+
+test("stop() waits for an AI look that is still running, and nothing it returns plans a clip", async () => {
+  const w = world({ startNow: T0 + 130_000, filler: true, speech: [] });
+  (w.info as { id: string }).id = "slow-ai";
+  let settled = false;
+  let stopCalled = false;
+  let stopped: Promise<void> | undefined;
+  const events: LiveEvent[] = [];
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    ai: true,
+    minutes: 30,
+    outDir: "/clips",
+    aiEverySec: 120,
+    onEvent: (e) => events.push(e),
+    deps: {
+      ...w.deps,
+      pickAI: async () => {
+        stopCalled = true;
+        stopped = h.stop();
+        await new Promise((r) => setTimeout(r, 40));
+        settled = true;
+        const m = { start: 40, end: 75, hook: "Late", description: "d", score: 9 };
+        return { moments: [m], candidates: [m] };
+      },
+    },
+  });
+  await h.done;
+  await stopped;
+  assert.ok(stopCalled, "the picker was asked");
+  assert.equal(settled, true, "stop() returned only after the picker call settled");
+  assert.equal(w.jobs.length, 0, "a pick that arrives while stopping makes no clip");
+  assert.ok(!events.some((e) => e.type === "ai" || e.type === "trigger"));
+  assert.equal(h.status().state, "stopped");
 });
 
 test("transcribeLiveWindow and formatLiveLines give offsets back from the live edge", async () => {

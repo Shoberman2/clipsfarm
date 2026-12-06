@@ -490,6 +490,11 @@ export function checkLength(start: number, end: number, job: ClipJob) {
  * pull the whole video. Live streams are cut from YouTube's DVR window.
  */
 export async function createClip(job: ClipJob, outDir: string): Promise<ClipResult> {
+  // One bad job never sinks a batch: a job that is not even shaped like one is a failed result, not a throw.
+  if (typeof job !== "object" || job === null || typeof job.url !== "string") {
+    const shaped = typeof job === "object" && job !== null ? job : ({ start: 0, end: 0 } as ClipJob);
+    return { ok: false, job: { ...shaped, url: typeof shaped.url === "string" ? shaped.url : "" }, error: "A clip job must be an object with a string \"url\", plus \"start\" and \"end\".", elapsedMs: 0 };
+  }
   let r = await cutClip(job, outDir);
   if (!r.ok) return r;
   if (job.description?.trim()) {

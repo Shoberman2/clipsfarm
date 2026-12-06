@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createClip, descriptionText, formatTime, parseTime } from "../src/core.js";
+import { createClip, createClips, descriptionText, formatTime, parseTime, type ClipJob } from "../src/core.js";
 
 for (const [name, value, message] of [
   ["CLIPSWARM_CONCURRENCY", "0", "a positive integer"],
@@ -206,4 +206,32 @@ test("descriptionText appends a credit line built from the video's metadata", ()
   // Live clips link the stream without a timestamp; unknown videos fall back to the job URL.
   assert.match(descriptionText("x", { job, videoTitle: "Live", videoId: "abc123", live: { from: "t" }, sourceStart: 5 }), /watch\?v=abc123\n$/);
   assert.equal(descriptionText("x", { job }), "x\n\nSource: the original video https://youtu.be/abc123\n");
+});
+
+// ---------- one malformed job never sinks a batch ----------
+
+test("createClips: jobs that are not shaped like jobs fail one by one and the rest still run", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-batch-"));
+  // The last job is valid but has an end before its start: it is refused before any network call.
+  const results = await createClips([null, undefined, 7, { start: 0, end: 5 }, { url: "https://youtu.be/x", start: 10, end: 5 }] as unknown as ClipJob[], dir);
+  assert.equal(results.length, 5);
+  for (const r of results.slice(0, 4)) {
+    assert.equal(r.ok, false);
+    assert.match(r.error!, /must be an object with a string "url"/);
+    assert.equal(typeof r.job, "object");
+    assert.equal(typeof r.job.url, "string");
+  }
+  assert.equal(results[4].ok, false);
+  assert.equal(results[4].job.url, "https://youtu.be/x");
+  assert.doesNotMatch(results[4].error!, /must be an object/, "a well-formed job still goes through the normal path");
+});
+
+test("clipsfarm batch with a null entry prints the null entry as a failure and still runs the next job", () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-batch-cli-"));
+  const jobs = join(dir, "jobs.json");
+  writeFileSync(jobs, JSON.stringify([null, { url: "https://youtu.be/x", start: 10, end: 5 }]));
+  const r = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "batch", jobs, "--out", dir], { cwd: process.cwd(), encoding: "utf8", env: { ...process.env, CLIPSFARM_HOME: dir } });
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stdout.split("\n").filter((l) => l.startsWith("✗")).length, 2, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stderr, /TypeError|Cannot read/);
 });

@@ -12,7 +12,7 @@
  * Scheduling is external and stateless: `clipsfarm watch run` runs whatever is
  * due, so launchd, cron, `watch daemon` or an agent loop can all drive it.
  */
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,7 @@ import {
 import { sanitize, transcribeUrl } from "./viral.js";
 import { hasClaudeCli, MIN_SCORE, pickFromTranscript, pickWithAI, type Moment } from "./pick.js";
 import { configEnv, configuredEnvName, HOME } from "./env.js";
-import { withLock } from "./lock.js";
+import { withLock, writeFileAtomic } from "./lock.js";
 import { getAudienceSignals, type AudienceSignals, type Signal } from "./signals.js";
 import { addTasteEntries, entriesFromItem, excerptFor, syncViews, tasteSummary } from "./taste.js";
 
@@ -144,8 +144,7 @@ async function update<T>(fn: (s: State) => T | Promise<T>): Promise<T> {
     // Keep the inbox and seen-lists bounded.
     state.inbox = state.inbox.slice(-500);
     for (const k of Object.keys(state.seen)) state.seen[k] = state.seen[k].slice(-2000);
-    await writeFile(STATE() + ".tmp", JSON.stringify(state, null, 2));
-    await rename(STATE() + ".tmp", STATE());
+    await writeFileAtomic(STATE(), JSON.stringify(state, null, 2));
     return result;
   });
 }

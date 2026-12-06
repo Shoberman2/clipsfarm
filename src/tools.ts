@@ -13,7 +13,7 @@
  * This file must not import core.ts (core.ts imports this one).
  */
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -179,17 +179,34 @@ async function fetchToFile(fetchFn: FetchFn, url: string, part: string, onStart:
   return hash.digest("hex");
 }
 
-/** Renames over `dest`. Windows can't overwrite a running .exe but can rename it away first. */
-async function replaceFile(from: string, to: string): Promise<void> {
+/** The calls `replaceFile` makes, replaceable in tests. */
+export interface ReplaceIo {
+  rename: (from: string, to: string) => Promise<unknown>;
+  rm: (file: string) => Promise<unknown>;
+  exists: (file: string) => boolean;
+  platform: NodeJS.Platform;
+}
+
+/**
+ * Renames over `dest`. Windows can't overwrite a running .exe but can rename it away first.
+ * If the new file then can't be moved in, the old one is put back, so `to` is never left empty.
+ */
+export async function replaceFile(from: string, to: string, io: Partial<ReplaceIo> = {}): Promise<void> {
+  const fs: ReplaceIo = { rename, rm: (f) => rm(f, { force: true }), exists: existsSync, platform: process.platform, ...io };
   try {
-    await rename(from, to);
+    await fs.rename(from, to);
   } catch (e) {
-    if (process.platform !== "win32" || !existsSync(to)) throw e;
-    const old = `${to}.old`;
-    await rm(old, { force: true }).catch(() => {});
-    await rename(to, old);
-    await rename(from, to);
-    await rm(old, { force: true }).catch(() => {});
+    if (fs.platform !== "win32" || !fs.exists(to)) throw e;
+    // A name of our own, so two installers never fight over one `.old`.
+    const old = `${to}.${process.pid}-${randomBytes(4).toString("hex")}.old`;
+    await fs.rename(to, old);
+    try {
+      await fs.rename(from, to);
+    } catch (e2) {
+      await fs.rename(old, to).catch(() => {});
+      throw e2;
+    }
+    await fs.rm(old).catch(() => {});
   }
 }
 
