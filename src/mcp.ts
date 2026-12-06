@@ -3,7 +3,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
 import { createClip, formatTime, getTranscript, getVideoInfo, parseTime, searchTranscript, type ClipResult } from "./core.js";
+import { nextPreviews } from "./preview.js";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${(e as Error).message}` }], isError: true });
@@ -16,6 +18,10 @@ interface Batch {
   results: (ClipResult | undefined)[];
   done: number;
   all?: Promise<void>;
+  /** Send preview images with the results (create_clips `previews`, default true). */
+  previews: boolean;
+  /** Preview files already sent as images for this batch. */
+  sentPreviews: Set<string>;
 }
 
 const batches = new Map<string, Batch>();
@@ -30,6 +36,33 @@ async function report(jobId: string, batch: Batch, waitSec = DEFAULT_WAIT) {
     failed: finished.filter((r) => !r.ok).length,
     results: finished,
   };
+}
+
+/**
+ * The report as the usual JSON text block, followed (for clips finished since
+ * the last response) by a one-line label and an image block per preview strip.
+ */
+async function respond(jobId: string, batch: Batch, waitSec?: number) {
+  const body = await report(jobId, batch, waitSec);
+  const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
+    { type: "text", text: JSON.stringify(body, null, 2) },
+  ];
+  if (batch.previews) {
+    const { send, remaining } = nextPreviews(body.results, batch.sentPreviews);
+    for (const r of send) {
+      batch.sentPreviews.add(r.previewPath!); // before the await, so a concurrent get_clips can't send it twice
+      try {
+        const data = (await readFile(r.previewPath!)).toString("base64");
+        content.push({ type: "text", text: `Preview: ${r.job.label ?? path.basename(r.path!)}` }, { type: "image", data, mimeType: "image/jpeg" });
+      } catch {
+        batch.sentPreviews.delete(r.previewPath!);
+        // Unreadable preview: skip it. It's still listed as previewPath in the JSON.
+      }
+    }
+    if (remaining)
+      content.push({ type: "text", text: `${remaining} more preview image${remaining > 1 ? "s" : ""} not shown (max 6 per response): call get_clips with jobId "${jobId}" for the next ones, or open their previewPath.` });
+  }
+  return { content };
 }
 
 const time = z
@@ -106,7 +139,7 @@ export async function startMcpServer(defaultOutDir: string) {
     "create_clips",
     {
       description:
-        "Cut one or more clips from YouTube videos (including streams that are live right now) in parallel. Only the requested sections are downloaded. Jobs can span different videos. Returns a result per job; failures don't abort the batch. Live results include the wall-clock range covered. Viral clips take ~15-60s each; if the batch isn't done within waitSec, you get finished results plus a jobId: call get_clips with it until pending is 0.",
+        "Cut one or more clips from YouTube videos (including streams that are live right now) in parallel. Only the requested sections are downloaded. Jobs can span different videos. Returns a result per job; failures don't abort the batch. Live results include the wall-clock range covered. Viral clips take ~15-60s each; if the batch isn't done within waitSec, you get finished results plus a jobId: call get_clips with it until pending is 0. Each finished clip comes with a small preview image (4 frames): look at it, check the header isn't cut off and that names in the captions are spelled right (captionFixes lists what was auto-corrected), and re-render with corrections (or autoFix: false) when they aren't.",
       inputSchema: {
         clips: z
           .array(
@@ -125,6 +158,11 @@ export async function startMcpServer(defaultOutDir: string) {
               captions: z.boolean().optional().describe("Viral: animated captions, default true"),
               background: z.string().optional().describe('Viral: background colour behind the video, default "#000000". The full frame is always shown, never cropped.'),
               accent: z.string().optional().describe('Viral: highlight colour for the spoken word, default "#FFE600"'),
+              corrections: z
+                .array(z.object({ from: z.string(), to: z.string() }))
+                .optional()
+                .describe('Viral: fix names the captions got wrong, e.g. [{"from": "invidious", "to": "NVIDIA\'s"}]. Case-insensitive whole words; "from" may be several words ("open ai" -> "OpenAI"). Burned-in captions only; they win over autoFix.'),
+              autoFix: z.boolean().optional().describe("Viral: automatically fix names the captions misheard, using the video's title, channel and description. Default true; false to turn it off. What was changed is listed in captionFixes."),
               precise: z.boolean().optional().describe("Live only: frame-accurate cut (slower re-encode). Default snaps start to a keyframe ≤5s earlier."),
               description: z
                 .string()
@@ -136,16 +174,17 @@ export async function startMcpServer(defaultOutDir: string) {
           )
           .min(1),
         outDir: z.string().optional().describe(`Output directory, default ${defaultOutDir}`),
+        previews: z.boolean().optional().describe("Return each finished clip's preview strip as an image, default true. false = paths only (previewPath in the results)."),
         waitSec: z
           .number()
           .optional()
           .describe(`Seconds to wait before returning, default ${DEFAULT_WAIT}. If clips are still rendering, the response includes a jobId; collect the rest with get_clips.`),
       },
     },
-    async ({ clips, outDir, waitSec }, extra) => {
+    async ({ clips, outDir, waitSec, previews }, extra) => {
       const dir = path.resolve(outDir ?? defaultOutDir);
       const id = `clips_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-      const batch: Batch = { results: new Array(clips.length), done: 0 };
+      const batch: Batch = { results: new Array(clips.length), done: 0, previews: previews !== false, sentPreviews: new Set() };
       const token = extra._meta?.progressToken;
       batch.all = Promise.all(
         clips.map((job, i) =>
@@ -163,7 +202,7 @@ export async function startMcpServer(defaultOutDir: string) {
         ),
       ).then(() => {});
       batches.set(id, batch);
-      return json(await report(id, batch, waitSec));
+      return respond(id, batch, waitSec);
     },
   );
 
@@ -180,7 +219,7 @@ export async function startMcpServer(defaultOutDir: string) {
     async ({ jobId, waitSec }) => {
       const batch = batches.get(jobId);
       if (!batch) return fail(new Error(`Unknown jobId "${jobId}". Jobs are kept in memory until the server restarts.`));
-      return json(await report(jobId, batch, waitSec));
+      return respond(jobId, batch, waitSec);
     },
   );
 

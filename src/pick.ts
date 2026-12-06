@@ -26,6 +26,8 @@ export interface Moment {
   /** AI picks only: the exact first / last words spoken, used to snap the cut to word timings. */
   firstWords?: string;
   lastWords?: string;
+  /** AI picks only: names or terms the captions misheard inside this clip; become the clip's caption corrections. */
+  fixes?: { from: string; to: string }[];
 }
 
 /** AI candidates scoring below this are dropped. */
@@ -146,6 +148,7 @@ For each candidate:
 - kind: humor, conflict, surprise, story, emotion, quote or insight
 - hook: the on-screen header (rules below)
 - description: the post text to paste under the video (rules below)
+- fixes: names or terms the captions misheard inside this clip, as [{"from": "<as written in the transcript>", "to": "<correct spelling>"}]; judge from the title and context, and leave it empty when unsure
 - why: one short reason it works
 
 Hook header rules:
@@ -168,7 +171,7 @@ Transcript (each line starts with its time in seconds; ">>" marks a new speaker;
 ${lines.join("\n")}
 
 Reply with ONLY a JSON array, no prose:
-[{"start": <seconds>, "end": <seconds>, "first_words": "<exact words>", "last_words": "<exact words>", "kind": "<kind>", "score": <whole number from 1 to 10>, "hook": "<header text>", "description": "<post text>", "why": "<one short reason>"}]`;
+[{"start": <seconds>, "end": <seconds>, "first_words": "<exact words>", "last_words": "<exact words>", "kind": "<kind>", "score": <whole number from 1 to 10>, "hook": "<header text>", "description": "<post text>", "fixes": [{"from": "<as written>", "to": "<correct spelling>"}], "why": "<one short reason>"}]`;
 }
 
 /** Splits a long transcript into consecutive parts that each fit one prompt, overlapping so no moment is cut in half. */
@@ -246,9 +249,24 @@ export function parsePicks(text: string, duration: number, opts: { keepOverlaps?
     if (typeof r.kind === "string" && r.kind.trim()) m.kind = r.kind.trim().toLowerCase();
     if (typeof r.first_words === "string" && r.first_words.trim()) m.firstWords = r.first_words.trim();
     if (typeof r.last_words === "string" && r.last_words.trim()) m.lastWords = r.last_words.trim();
+    const fixes = parseFixes(r.fixes);
+    if (fixes.length) m.fixes = fixes;
     if (opts.keepOverlaps || !picks.some((p) => m.start < p.end && m.end > p.start)) picks.push(m);
   }
   return picks.sort((a, b) => a.start - b.start);
+}
+
+/** The model's caption fixes: well-formed {from, to} pairs only. Anything else is dropped, never fatal. */
+function parseFixes(v: unknown): { from: string; to: string }[] {
+  if (!Array.isArray(v)) return [];
+  const out: { from: string; to: string }[] = [];
+  for (const f of v.slice(0, 12) as Record<string, unknown>[]) {
+    if (!f || typeof f !== "object" || typeof f.from !== "string" || typeof f.to !== "string") continue;
+    const from = f.from.replace(/\s+/g, " ").trim();
+    const to = f.to.replace(/\s+/g, " ").trim();
+    if (from && to && from.length <= 60 && to.length <= 60 && from.toLowerCase() !== to.toLowerCase()) out.push({ from, to });
+  }
+  return out;
 }
 
 const tokens = (s: string) =>

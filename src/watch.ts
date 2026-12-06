@@ -376,6 +376,7 @@ async function clipVideo(watch: Watch, info: RawInfo, url: string): Promise<Pick
     style: watch.style ?? "viral",
     title: m.hook ?? fallbackHook,
     description: m.description,
+    corrections: m.fixes,
     label: `${day}-${slug(info.title).slice(0, 40)}-${i + 1}`,
   }));
   const results = await createClips(jobs, watch.outDir ?? defaultOutDir(watch.id));

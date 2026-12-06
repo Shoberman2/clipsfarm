@@ -15,6 +15,9 @@ import opentype from "opentype.js";
 import { Resvg } from "@resvg/resvg-js";
 import { exec, hasCommand, withRetry, ytdlp, type Word } from "./core.js";
 import { configEnv } from "./env.js";
+import { dropNonSpeech } from "./captions.js";
+
+export { dropNonSpeech };
 
 export interface ViralOptions {
   /** Header hook text. Omit or "" for no header. */
@@ -197,24 +200,6 @@ export function buildCaptionFrames(words: Word[], duration: number): CaptionFram
 
 // ---------- local transcription (whisper.cpp) ----------
 
-/**
- * Removes whisper's non-speech markers, which can span several word tokens:
- * "[BLANK_AUDIO]", "(upbeat" + "music)", "♪♪", ">>".
- */
-export function dropNonSpeech(words: Word[]): Word[] {
-  const out: Word[] = [];
-  let depth = 0;
-  for (const w of words) {
-    const opens = (w.text.match(/[[(]/g) ?? []).length;
-    const closes = (w.text.match(/[\])]/g) ?? []).length;
-    const inside = depth > 0 || opens > 0;
-    depth = Math.max(0, depth + opens - closes);
-    if (inside || !w.text || /^[♪♫\s]+$|^>+$/.test(w.text)) continue; // ">>" = speaker change
-    out.push(w);
-  }
-  return out;
-}
-
 const newWhisperModel = path.join(os.homedir(), ".cache", "clipsfarm", "ggml-base.en.bin");
 const oldWhisperModel = path.join(os.homedir(), ".cache", "clipswarm", "ggml-base.en.bin");
 export const WHISPER_MODEL =
@@ -228,7 +213,7 @@ async function findWhisper(): Promise<string | undefined> {
  * Word-level transcript of a local file with whisper.cpp, or undefined if
  * whisper isn't set up. Used for live streams and videos without captions.
  */
-export async function transcribeLocal(videoPath: string): Promise<Word[] | undefined> {
+export async function transcribeLocal(videoPath: string, prompt?: string): Promise<Word[] | undefined> {
   const bin = await findWhisper();
   if (!bin || !existsSync(WHISPER_MODEL)) return undefined;
   const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-asr-"));
@@ -236,7 +221,8 @@ export async function transcribeLocal(videoPath: string): Promise<Word[] | undef
     const wav = path.join(tmp, "a.wav");
     await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav]);
     const base = path.join(tmp, "out");
-    await exec(bin, ["-m", WHISPER_MODEL, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", base, "-np"]);
+    // `prompt` (names from the video's metadata) nudges whisper toward the right spellings.
+    await exec(bin, ["-m", WHISPER_MODEL, "-f", wav, "-ml", "1", "-sow", "-oj", "-of", base, "-np", ...(prompt ? ["--prompt", prompt] : [])]);
     const json = JSON.parse(await readFile(`${base}.json`, "utf8")) as {
       transcription: { offsets: { from: number; to: number }; text: string }[];
     };

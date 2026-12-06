@@ -220,3 +220,16 @@ test("trimLeadingFiller opens the clip on real words", () => {
   assert.deepEqual(trimLeadingFiller({ start: 101.5, end: 110 }, words), { start: 101.5, end: 110 });
   assert.deepEqual(trimLeadingFiller({ start: 100, end: 108.5 }, words), { start: 100, end: 108.5 });
 });
+
+test("parsePicks keeps well-formed caption fixes and drops bad ones without losing the pick", () => {
+  const [a] = parsePicks('[{"start": 1, "end": 30, "fixes": [{"from": "invidious", "to": "NVIDIA\'s"}, {"from": "x"}, 7, {"from": "Same", "to": "same"}]}]', 600);
+  assert.deepEqual(a.fixes, [{ from: "invidious", to: "NVIDIA's" }]);
+  for (const fixes of ['"oops"', "[]", "{}", "null", "[[1,2]]", '[{"from": 1, "to": 2}]']) {
+    const [m] = parsePicks(`[{"start": 1, "end": 30, "hook": "h", "fixes": ${fixes}}]`, 600);
+    assert.equal(m.start, 1);
+    assert.equal(m.hook, "h");
+    assert.equal(m.fixes, undefined, fixes);
+  }
+  const [none] = parsePicks('[{"start": 1, "end": 30}]', 600);
+  assert.ok(!("fixes" in none));
+});
