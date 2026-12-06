@@ -256,3 +256,33 @@ test("syncViews reports progress and records a changed count", async () => {
   assert.equal(again.changed.length, 0, "an unchanged count is not reported");
   assert.equal(await store.summary(), "", "summary stays empty below 3 decisions");
 });
+
+test("syncViews drops a count (or a failure stamp) when the posted link changed while it was being read", async () => {
+  // e1's read succeeds and e2's fails, and both links are replaced while the old ones are being read.
+  let store!: TasteStore;
+  const fetchViews = async (url: string) => {
+    if (url === "https://a.test/old1") {
+      await store.setPosted("e1", "https://a.test/new1");
+      return 999;
+    }
+    await store.setPosted("e2", "https://a.test/new2");
+    throw new Error("HTTP 429");
+  };
+  store = createTasteStore({ home: tmp(), now: () => NOW, fetchViews });
+  await store.add([entry(1), entry(2)]);
+  for (const [id, url] of [["e1", "https://a.test/old1"], ["e2", "https://a.test/old2"]]) {
+    await store.decide(id, "keep");
+    await store.setPosted(id, url);
+  }
+  const r = await store.syncViews();
+  assert.equal(r.checked, 2);
+  assert.deepEqual(r.changed, []);
+  assert.deepEqual(r.warnings, []);
+  const [e1, e2] = [(await store.get("e1"))!, (await store.get("e2"))!];
+  assert.equal(e1.postedUrl, "https://a.test/new1");
+  assert.equal(e1.views, undefined, "the old link's count is not kept against the new link");
+  assert.equal(e1.viewsAt, undefined);
+  assert.equal(e1.viewsTriedAt, undefined);
+  assert.equal(e2.postedUrl, "https://a.test/new2");
+  assert.equal(e2.viewsTriedAt, undefined, "the failure stamp is dropped too, so the next sync reads the new link");
+});

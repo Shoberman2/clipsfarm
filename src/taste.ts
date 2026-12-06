@@ -421,7 +421,8 @@ export function createTasteStore(opts: { home?: string; fetchViews?: (url: strin
       await update((entries) => {
         for (const r of results) {
           const e = entries.find((x) => x.id === r.e.id);
-          if (!e) continue;
+          // The link changed while we were reading the old one: this count belongs to a link the entry no longer has.
+          if (!e || e.postedUrl !== r.e.postedUrl) continue;
           e.viewsTriedAt = stamp;
           if ("error" in r) report.warnings.push(`${label(r.e)}: could not read the view count (${clip(oneLine(r.error ?? ""), 120)})`);
           else if (r.views === undefined) report.warnings.push(`${label(r.e)}: the page shows no view count`);
