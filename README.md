@@ -55,7 +55,7 @@ OpusClip-style apps decide for you what's "viral". clipsfarm gives **your agent*
 - **Captions from real word timings**: YouTube's auto-captions for regular videos, and local [whisper.cpp](https://github.com/ggml-org/whisper.cpp) for live streams. Free and offline.
 - **Runs on autopilot**: give it a category and a schedule ("netflix stock, every 6h"), and it finds new videos, has AI pick the moments and write the hooks, and renders the clips in the background.
 - **Built for swarms**: dozens of parallel jobs across many videos and many simultaneous agents, all through one shared queue. Transcripts are fetched once per video, and one bad job never sinks a batch.
-- **Fast and frugal**: downloads only the seconds you clip (not the whole 3-hour stream), and uses hardware encoding on macOS.
+- **Fast and frugal**: downloads only the seconds you clip (not the whole 3-hour stream), and uses hardware encoding on macOS. An 8-minute video became 3 captioned vertical clips in 66 seconds on a MacBook Pro: [how it was measured](docs/BENCHMARK.md).
 - **Works with any ffmpeg**: text is rendered by clipsfarm itself, so stock builds without `drawtext`/`libass` (e.g. Homebrew's) work fine.
 
 ## Install
