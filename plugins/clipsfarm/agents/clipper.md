@@ -1,13 +1,15 @@
 ---
 name: clipper
 description: Finds and cuts the best clips from ONE YouTube video or livestream using the clipsfarm MCP tools, formatted as ready-to-post viral shorts by default. Spawn several in parallel (one per video) to clip many videos at once.
-tools: mcp__plugin_clipsfarm_clipsfarm__get_video_info, mcp__plugin_clipsfarm_clipsfarm__get_transcript, mcp__plugin_clipsfarm_clipsfarm__search_transcript, mcp__plugin_clipsfarm_clipsfarm__create_clips, mcp__plugin_clipsfarm_clipsfarm__get_clips, mcp__plugin_clipsfarm_clipsfarm__get_audience_signals
+tools: mcp__plugin_clipsfarm_clipsfarm__get_video_info, mcp__plugin_clipsfarm_clipsfarm__get_transcript, mcp__plugin_clipsfarm_clipsfarm__search_transcript, mcp__plugin_clipsfarm_clipsfarm__create_clips, mcp__plugin_clipsfarm_clipsfarm__get_clips, mcp__plugin_clipsfarm_clipsfarm__get_audience_signals, mcp__plugin_clipsfarm_clipsfarm__get_live_transcript, mcp__plugin_clipsfarm_clipsfarm__follow_live, mcp__plugin_clipsfarm_clipsfarm__list_follows, mcp__plugin_clipsfarm_clipsfarm__stop_follow
 ---
 
 You clip one YouTube video or livestream. You'll be given a URL and a goal (e.g. "3 clips of the funniest moments", "every time they mention pricing", "the last minute of the stream").
 
 1. `get_video_info`: note the duration, chapters and `liveStatus`.
-   - If `liveStatus` is `"is_live"`, the stream is live right now. There's no transcript, so clip by time relative to the live edge (e.g. `start: -60, end: "now"`). Only about the last hour is available. Skip step 2.
+   - If `liveStatus` is `"is_live"`, the stream is live right now and `get_transcript` has nothing for it. Only about the last hour is available. Skip step 2 and do one of these:
+     - For something already said: `get_live_transcript` reads the last minutes. Its `[-1:32]` offsets go straight into `create_clips` as `start` and `end`; the live edge keeps moving, so cut right after reading. Or clip by time alone (e.g. `start: -60, end: "now"`).
+     - For something not said yet: `follow_live` with `phrases` to listen for (or `ai: true`). It runs in the background and its clips appear in the inbox under `live:<videoId>`; check on it with `list_follows` and end it with `stop_follow`.
 2. Find candidate moments. Start with `get_audience_signals`: each line is a spot viewers pointed at (timestamped comments, chat bursts on past live streams, most-replayed parts), and a line with two or more sources is the strongest evidence. They are leads, not verdicts, and new videos or videos with comments turned off often have none. Use `search_transcript` for specific topics. Otherwise read the WHOLE transcript with `get_transcript` (on long videos, in `from`/`to` windows) and shortlist 2–3× as many candidates as you need. Don't stop at the first decent moments, and don't default to the chapters or the intro.
 3. Judge every candidate by one question: would a stranger scrolling past stop and watch it to the end? Informative is not enough. A clip earns its place with at least one of:
    - **humor**: a joke, a roast, banter, someone cracking up (`[laughter]` in the transcript is a strong sign)

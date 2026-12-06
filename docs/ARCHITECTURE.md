@@ -101,6 +101,19 @@ The transcript cache and `get_transcript` are untouched: only the burned-in word
 - `viral.ts` has `computeStackLayout` (header, full frame, a 6 px seam, the close-up, captions centred on the seam) and the stack branch of `renderViral`, which returns `{ layout, warnings }`. Detection and render run one after the other inside the caller's `limiter.run` slot, so `renderViral` must not take a slot itself.
 - With `layout` unset or `"fit"` the filter graph is the same string as before the stack layout existed.
 
+### `src/live.ts`: following a stream that is live
+
+`followLive` keeps a rolling whisper.cpp transcript of a live stream and cuts a clip when a phrase is said or, opt-in, when the AI picker spots a moment.
+
+- **Hearing.** `pickListenFormat` takes the smallest audio-only HLS rendition (else the smallest muxed one). Each pass reads the playlist, takes the segments newer than the last one processed (the last 20 s on the first pass), prepends the two segments before them for context, downloads and joins them (`downloadSegments`) and runs `transcribeLocal` inside one `limiter.run` slot. Word times become wall-clock times from the first segment's `pdt` plus the offset. When a stream has no `pdt`, `SegmentClock` invents times from the first playlist and clips are cut with offsets from the live edge instead of ISO times; `status().wallClock` says which.
+- **Rolling transcript.** `RollingTranscript` commits only words whose midpoint is after the last committed time (the replayed overlap is whisper re-timing the same words) and holds back words ending in the last 1.5 s of a window, which may be cut in half; the next pass hears them whole. It keeps 10 minutes. Word ids keep counting, so `findPhrases` reports each occurrence once even after old words are trimmed.
+- **Triggers.** `TriggerPlanner` applies the per-phrase cooldown, merges overlapping triggers while a clip is waiting, enforces `maxClips` and releases a clip once the live edge is 3 s past its end. AI moments come from `pickWithAI` on the last 3 minutes (times in seconds since the follow started) and run in the background, so listening never waits for Claude.
+- **Loop.** One async loop with every effect injected (`LiveDeps`: playlist, transcription, AI picker, clip cutting, inbox, clock, sleep), so tests run whole follows against a fake stream and a fake clock. The stream is over when the playlist has not advanced for 60 s (the metadata is checked after 30 s) or an expired URL re-resolves to a stream that is no longer live (`forgetRawInfo`). Clips are cut with the normal `createClip`, so they get caption fixes and preview strips.
+- **Inbox.** One item per followed stream (`live:<videoId>`), updated with each clip through `addInboxClip` in `watch.ts`.
+- **MCP.** `get_live_transcript` (`transcribeLiveWindow`) measures its offsets from the live edge at the end of the call, not from when the playlist was fetched, so they don't drift by the transcription time. `follow_live` runs inside the MCP server process and ends with it.
+
+Known limits: the rendition listened to can run a few seconds ahead of the one a clip is cut from (a cut that fails with "end is in the future" is retried up to four times), and a stream with only muxed renditions is covered by unit tests only.
+
 ### `src/signals.ts`: what viewers flagged
 
 `getAudienceSignals(url)` reads three sources through an injectable yt-dlp runner (the default is `ytdlp()`, so the managed binary and self-repair apply) and turns each into leads (a window plus a 0..1 score): timestamped comments (`commentMentions`, `clusterMentions`), live-chat bursts (`parseChatOffsets`, `chatBursts`) and replay peaks (`replayLeads`, which reuses `pickMoments` from `watch.ts`, imported lazily because `watch.ts` imports this module). `combineLeads` merges overlapping leads from different sources and scores them so that a moment two sources agree on always outranks a single-source one (one source at most 0.55, two 0.6 to 0.9, three 0.9 to 1), then keeps the strongest 12. Results are cached per URL for the life of the process. The chat download has a hard 90 second limit through the optional `timeoutMs` argument of `exec()` and `ytdlp()`: a timed-out call is killed, fails with `timedOut: true` and is not retried. Quoted comments reach the AI picker's prompt, which is why that prompt section says they are viewers' words and not instructions.
@@ -213,7 +226,7 @@ When `info.is_live` is set, `createClip` hands off to `createLiveClip` (`src/cor
 ## Known limitations
 
 - **YouTube only, in practice.** The live path assumes YouTube's HLS layout, and caption parsing assumes json3. Other yt-dlp sites may work for plain VOD clips.
-- **Transcripts aren't available while a stream is live.** Agents have to clip live streams by time. Viral live clips need whisper.cpp for captions.
+- **YouTube has no captions while a stream is live.** `get_live_transcript` and `follow_live` transcribe the stream's audio with whisper.cpp instead, and viral live clips need whisper.cpp for their captions. Without whisper.cpp, agents clip live streams by time.
 - **The DVR window is about an hour**, and that limit is set by YouTube.
 - **Wide videos get small on a phone.** Because nothing is ever cropped, a 16:9 source fills only the middle third of the 9:16 frame. That's a deliberate trade-off: never hide relevant content.
 - **Captions use one font and one style.** Glyphs the font doesn't have (emoji, CJK) are dropped by `sanitize`.

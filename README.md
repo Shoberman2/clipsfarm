@@ -153,6 +153,38 @@ Paste a link to a stream that's live right now (a `watch?v=` or a channel's `/li
 - Plain live clips are stream-copied for speed and start on the previous keyframe (≤5s early). `live.from` / `live.to` in the result give the exact wall-clock range. Use `precise: true` for frame-accurate cuts. Viral clips are always frame-accurate.
 - `end` can't be in the future. Retry once it has aired.
 
+### Follow a live stream and clip it as things are said
+
+`clipsfarm live` listens to a stream that is live right now, keeps a rolling transcript of it on your machine (whisper.cpp, nothing is uploaded) and cuts a clip by itself each time a phrase you named is said. Run `clipsfarm setup` once first so whisper.cpp's model is in place.
+
+```bash
+clipsfarm live https://www.youtube.com/@NASA/live --when "liftoff" --when "touchdown confirmed" --for 2h
+clipsfarm live <url> --when "breaking news" --before 25 --after 10 --out ~/clips/live
+clipsfarm live <url> --ai --for 90m          # also clip strong moments the AI picker finds (uses your Claude Code account)
+```
+
+It prints one line per event: how much it has heard, each trigger, and each finished clip with its path. It stops when the time is up (`--for`, default 60m, at most 12h), when the stream ends, at `--max-clips` (default 20), or on Ctrl+C, which first finishes clips already triggered.
+
+- A phrase matches when its words are said one after another, ignoring case and punctuation. Words of five or more letters may be off by one letter, because whisper's small model mishears.
+- The clip runs from `--before` seconds (default 20) before the phrase to `--after` seconds (default 10) after it. clipsfarm waits until that end has aired, then cuts a viral 9:16 clip (`--plain` for no header or captions). Expect the file 30 to 60 seconds after the phrase was said.
+- The header is `--title` if you gave one. Otherwise it is the sentence the phrase was said in, at most 10 words. AI clips use the picker's own hook and edges.
+- The same phrase does not trigger again within `--cooldown` seconds (default 90), and triggers that overlap merge into one clip.
+- Every clip lands in the watch inbox (`clipsfarm watch inbox`) under `live:<videoId>`, with the same desktop notification watches use.
+
+With `--ai`, every 2 minutes the last 3 minutes of transcript go to the local Claude Code CLI, the same picker and the same 7-out-of-10 bar that watches use.
+
+Agents get this as four tools. `follow_live` starts a follow in the background, `list_follows` and `stop_follow` manage it, and `get_live_transcript` lets an agent read what was just said on a stream that is still live:
+
+```text
+get_live_transcript { url, seconds: 120 }
+[-2:03] If someone lost their job to AI, would you...
+[-1:58] We don't want to be a party of wealth.
+
+create_clips { clips: [{ url, start: "-1:58", end: "-1:49", style: "viral" }] }
+```
+
+The offsets count back from the live edge, and the edge keeps moving, so cut soon after reading. A follow started by an agent lives inside the MCP server, so it ends when that session closes; use the `clipsfarm live` command for long unattended runs.
+
 ## Watches: clips that find themselves
 
 Give clipsfarm a category and a schedule. It searches YouTube for new videos, picks the best moments, and renders them as viral clips while you're away. A Mac notification appears when new clips land.
@@ -233,6 +265,8 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 | `get_video_info` | Title, channel, duration, chapters, `liveStatus` |
 | `get_transcript` | Timestamped transcript as compact `[m:ss] text` lines, optionally windowed with `from`/`to` |
 | `search_transcript` | Where a phrase is said, as padded time windows ready to clip |
+| `get_live_transcript` | What was just said on a stream that is live now, as `[-1:32] text` lines whose offsets go straight into `create_clips` |
+| `follow_live`, `list_follows`, `stop_follow` | Clip a live stream by itself when a phrase is said (or when the AI picker spots a moment); clips land in the inbox |
 | `get_audience_signals` | Where viewers pointed: timestamped comments, live-chat bursts and most-replayed parts, each with its evidence |
 | `create_clips` | Cuts many clips in parallel across any number of videos, live or not. Options: `style`, `title`, `captions`, `accent`, `background`, `layout`, `focus`, `corrections`, `autoFix`, `description`, `label`, `vertical`, `maxHeight`, `precise`. Returns a preview strip of each clip as an image |
 | `get_clips` | Collects results from a batch still rendering. `create_clips` returns after ~40s with a `jobId` so MCP clients' ~60s timeouts never kill long batches |
@@ -244,6 +278,7 @@ Contributors: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a full walkth
 ```bash
 clipsfarm clip <url> 13:53 14:28 --viral --title "His best advice in 30 seconds"
 clipsfarm clip <live-url> -60 now --viral --title "This just happened live"
+clipsfarm live <live-url> --when "breaking news" --for 2h         # clip by itself whenever the phrase is said
 clipsfarm clip <url> 13:53 14:28 --viral --layout stack           # full frame on top, speaker close-up below
 clipsfarm clip <url> 13:53 14:28 --viral --fix "jenson=Jensen"    # fix a name in the captions
 clipsfarm clip <url> 1:23 1:58 --label raw-cut                    # plain clip
@@ -310,7 +345,7 @@ CI runs the test suite (including a real ffmpeg render) on all three.
 
 - **YouTube changes break downloaders.** clipsfarm updates its own yt-dlp and retries when that happens. If you manage yt-dlp yourself, update it first when clips start failing (`yt-dlp -U`). clipsfarm's error messages say so.
 - **Heavy use can get rate-limited.** YouTube sometimes returns HTTP 429 for captions after many requests. clipsfarm retries, and falls back to transcribing audio locally with whisper.cpp.
-- **Live streams:** only about the last hour is available, and there's no transcript while live.
+- **Live streams:** only about the last hour is available. YouTube has no captions for a stream that is still live, so live transcripts and live captions come from whisper.cpp on your machine. Its small English model mishears names and loses words under music or noise.
 - **"Most replayed" data** only appears on videos a few days old, so watches use AI picking first.
 - **Wide videos are small on a phone** in the default layout, because clipsfarm never crops the main frame. This is deliberate: nothing relevant gets cut off. `--layout stack` fills the rest of the screen with a close-up of the speaker.
 - **The stack close-up guesses who is speaking** from mouth movement. It can pick the wrong person when faces are small, turned away or moving a lot. `focus` overrides it.
