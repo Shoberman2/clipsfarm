@@ -9,7 +9,7 @@
  * worse than no clip.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { formatTime, resolveCommand, type TranscriptSegment, type Word } from "./core.js";
+import { formatTime, killTree, resolveCommand, type TranscriptSegment, type Word } from "./core.js";
 
 export interface Moment {
   start: number;
@@ -102,9 +102,9 @@ export function runClaude(
       stopping = why;
       clearTimeout(timer);
       if (exited) return reject(why);
-      p.kill("SIGTERM");
+      killTree(p, "SIGTERM");
       killTimer = setTimeout(() => {
-        if (!exited) p.kill("SIGKILL");
+        if (!exited) killTree(p, "SIGKILL");
       }, killAfterMs);
       killTimer.unref();
     };

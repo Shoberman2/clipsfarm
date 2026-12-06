@@ -961,3 +961,215 @@ test("addInboxClip accumulates clips on one item and moves it to the newest end"
   assert.equal(item[0].note, "first\nsecond");
   assert.equal(item[0].foundAt, "2026-12-06T00:00:00Z", "the first sighting time is kept");
 });
+
+// ---------- round 5: reads that time out really stop ----------
+
+const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const guarded = <T>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms).unref())]);
+
+test("the real transcribe: calls that are cancelled all settle, and the shared queue is free again", async () => {
+  const core = await import("../src/core.js");
+  const limiter = core.limiter as unknown as { max: number; run<T>(fn: () => Promise<T>): Promise<T> };
+  const realFetch = globalThis.fetch;
+  let fetches = 0;
+  // A fetch that settles only when its signal aborts: a request that hangs.
+  globalThis.fetch = ((_url: unknown, init?: RequestInit) =>
+    new Promise((_, reject) => {
+      fetches++;
+      const fail = () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+      if (init?.signal?.aborted) return fail();
+      init?.signal?.addEventListener("abort", fail, { once: true });
+    })) as typeof fetch;
+  try {
+    const seg: HlsSegment = { seq: 1, start: 0, dur: 5, url: "http://fake.invalid/seg1.ts", pdt: T0 };
+    const n = limiter.max + 2; // every slot taken, two more waiting
+    const acs = Array.from({ length: n }, () => new AbortController());
+    const calls = acs.map((ac) => live.realDeps.transcribe([seg], ac.signal).then(() => "finished", (e: Error) => e));
+    await pause(100);
+    assert.equal(fetches, limiter.max, "every slot is busy with a hanging download");
+    for (const ac of acs) ac.abort();
+    const results = await guarded(Promise.all(calls), 3000, "the cancelled transcriptions");
+    assert.ok(results.every((r) => r instanceof Error), "every call rejected");
+    const t0 = Date.now();
+    assert.equal(await guarded(limiter.run(async () => "started"), 200, "a new job"), "started");
+    assert.ok(Date.now() - t0 < 200);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+for (const [what, limitMs] of [["fetchPlaylist", 30_000], ["transcribe", 180_000]] as const) {
+  test(`the signal handed to ${what} is aborted when its time limit passes`, async () => {
+    const said = T0 + 400_000;
+    const w = world({ startNow: T0 + 130_000, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+    (w.info as { id: string }).id = `signal-limit-${what}`;
+    let calls = 0;
+    let calledAt = 0;
+    let abortedAt = 0;
+    let abortedWhenCalled: boolean | undefined;
+    const real = w.deps[what]! as (...a: unknown[]) => Promise<unknown>;
+    const h = await live.followLive({
+      url: "u",
+      phrases: ["breaking news"],
+      minutes: 12,
+      outDir: "/clips",
+      deps: {
+        ...w.deps,
+        [what]: async (...a: unknown[]) => {
+          if (++calls !== 3) return real(...a);
+          const signal = a[a.length - 1] as AbortSignal;
+          calledAt = w.clock();
+          abortedWhenCalled = signal.aborted;
+          signal.addEventListener("abort", () => (abortedAt = w.clock()), { once: true });
+          return new Promise(() => {});
+        },
+      },
+    });
+    await h.done;
+    assert.equal(abortedWhenCalled, false);
+    assert.ok(abortedAt > 0, "the signal was aborted");
+    assert.ok(abortedAt - calledAt >= limitMs, `aborted ${(abortedAt - calledAt) / 1000}s after the call, limit ${limitMs / 1000}s`);
+    assert.equal(h.status().reason, "time is up");
+  });
+}
+
+test("the signal handed to a playlist read is aborted at once when stop() interrupts it, and a stop with nothing waiting reads no more", async () => {
+  const w = world({ startNow: T0 + 130_000, speech: [] });
+  (w.info as { id: string }).id = "stop-nothing-waiting";
+  let reads = 0;
+  let stopAt = 0;
+  let abortedAt = -1;
+  let stopped: Promise<void> | undefined;
+  let hungSignal: AbortSignal | undefined;
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 60,
+    outDir: "/clips",
+    deps: {
+      ...w.deps,
+      fetchPlaylist: async (url, signal) => {
+        if (++reads < 4) return w.deps.fetchPlaylist!(url);
+        hungSignal = signal;
+        signal!.addEventListener("abort", () => (abortedAt = w.clock()), { once: true });
+        stopAt = w.clock();
+        stopped = h.stop();
+        return new Promise<HlsSegment[]>(() => {});
+      },
+    },
+  });
+  await guarded(h.done, 5000, "the follow");
+  await stopped;
+  assert.equal(h.status().reason, "stopped");
+  assert.equal(reads, 4, "no second read after the interrupted one");
+  assert.ok(hungSignal?.aborted);
+  assert.equal(abortedAt, stopAt, "aborted by the stop request, not by the 30 s limit");
+  assert.ok(w.clock() - stopAt < 30_000, `the fake clock moved ${(w.clock() - stopAt) / 1000}s after the stop`);
+});
+
+test("stop() with a clip waiting and reads that hang: the follow ends at the drain limit (90 s, plus at most 1 s) and flushes the clip", async () => {
+  const said = T0 + 150_000;
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+  (w.info as { id: string }).id = "drain-bound";
+  let triggered = false;
+  let stopAt = 0;
+  let stopped: Promise<void> | undefined;
+  const limits: number[] = [];
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 60,
+    outDir: "/clips",
+    onEvent: (e) => void (triggered ||= e.type === "trigger"),
+    deps: {
+      ...w.deps,
+      fetchPlaylist: async (url, signal) => {
+        if (!triggered) return w.deps.fetchPlaylist!(url);
+        const at = w.clock();
+        signal!.addEventListener("abort", () => limits.push(w.clock() - at), { once: true });
+        if (!stopped) {
+          stopAt = at;
+          stopped = h.stop();
+        }
+        return new Promise<HlsSegment[]>(() => {});
+      },
+    },
+  });
+  await guarded(h.done, 5000, "the follow");
+  await stopped;
+  assert.equal(h.status().reason, "stopped");
+  const took = w.clock() - stopAt;
+  assert.ok(took <= 90_000 + 1000, `took ${took / 1000}s of fake time after the stop; the bound is 90 s (DRAIN_MAX_MS) plus 1 s`);
+  assert.ok(limits.slice(1).every((l) => l <= 30_000), `limits ${limits}`);
+  assert.ok(limits.some((l) => l < 30_000), "a read near the deadline got less than its normal limit");
+  assert.equal(w.jobs.length, 1, "the waiting clip was flushed");
+});
+
+// ---------- round 5: the stall check ----------
+
+test("a stall of 60 s or more ends the follow without any metadata lookup", async () => {
+  const w = world({ startNow: T0 + 130_000, stall: { from: T0 + 200_000, to: Infinity }, speech: [] });
+  (w.info as { id: string }).id = "stall-no-lookup";
+  let lookups = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["x"],
+    minutes: 60,
+    pollSec: 70,
+    outDir: "/clips",
+    deps: { ...w.deps, peekInfo: async () => (lookups++, w.info) },
+  });
+  await guarded(h.done, 5000, "the follow");
+  assert.equal(h.status().reason, "the stream ended");
+  assert.equal(lookups, 0);
+});
+
+test("a metadata lookup that times out during a stall leaves one warning, and the follow listens on when the playlist moves again", async () => {
+  const said = T0 + 330_000;
+  const w = world({ startNow: T0 + 130_000, stall: { from: T0 + 200_000, to: T0 + 240_000 }, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+  (w.info as { id: string }).id = "stall-lookup-timeout";
+  let lookups = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 8,
+    outDir: "/clips",
+    deps: { ...w.deps, peekInfo: () => (lookups++, new Promise<RawInfo>(() => {})) },
+  });
+  await guarded(h.done, 5000, "the follow");
+  const st = h.status();
+  assert.equal(lookups, 1);
+  assert.equal(st.warnings.filter((x) => x === "Could not check whether the stream is still live: The metadata lookup timed out after 90 s").length, 1, st.warnings.join(" | "));
+  assert.equal(st.reason, "time is up", "the stream was still live");
+  assert.equal(w.jobs.length, 1, "it kept listening and heard the phrase");
+});
+
+test("a stall whose lookups fail: one warning per stall, and the stream is over when the stall reaches 60 s, not after a second lookup", async () => {
+  const w = world({ startNow: T0 + 130_000, stall: { from: T0 + 200_000, to: Infinity }, speech: [] });
+  (w.info as { id: string }).id = "stall-lookup-fails";
+  let lookups = 0;
+  let firstLookupAt = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["x"],
+    minutes: 60,
+    pollSec: 5,
+    outDir: "/clips",
+    deps: {
+      ...w.deps,
+      peekInfo: async () => {
+        firstLookupAt ||= w.clock();
+        throw new Error(`network down ${++lookups}`);
+      },
+    },
+  });
+  await guarded(h.done, 5000, "the follow");
+  const st = h.status();
+  assert.equal(st.reason, "the stream ended");
+  assert.ok(lookups >= 2, "it asked on more than one turn");
+  assert.equal(st.warnings.filter((x) => /^Could not check whether the stream is still live: network down/.test(x)).length, 1, st.warnings.join(" | "));
+  assert.ok(w.clock() - firstLookupAt <= 35_000, `ended ${(w.clock() - firstLookupAt) / 1000}s after the first lookup`);
+});

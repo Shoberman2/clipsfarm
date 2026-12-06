@@ -325,3 +325,186 @@ test("clipsfarm batch with a null entry prints the null entry as a failure and s
   assert.equal(r.stdout.split("\n").filter((l) => l.startsWith("✗")).length, 2, r.stdout + r.stderr);
   assert.doesNotMatch(r.stderr, /TypeError|Cannot read/);
 });
+
+// ---------- round 5: cancellation end to end ----------
+
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { getEventListeners } from "node:events";
+import { killTree, withRetry, ytdlp } from "../src/core.js";
+import { isYtdlpBreakage } from "../src/tools.js";
+
+const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const limiterInternals = limiter as unknown as { max: number; active: number; queue: unknown[] };
+const isAbortError = (e: unknown) => (e as Error)?.name === "AbortError";
+
+test("Semaphore: a queued caller whose signal aborts leaves the queue and never runs; the next caller still gets the slot", async () => {
+  const max = limiterInternals.max;
+  const gates: (() => void)[] = [];
+  const holders = Array.from({ length: max }, () => limiter.run(() => new Promise<void>((r) => gates.push(r))));
+  assert.equal(limiterInternals.active, max);
+  const ac = new AbortController();
+  const ran: string[] = [];
+  const a = limiter.run(async () => void ran.push("a"), ac.signal);
+  const b = limiter.run(async () => void ran.push("b"));
+  const rejectedA = assert.rejects(a, isAbortError);
+  assert.equal(limiterInternals.queue.length, 2);
+  ac.abort();
+  await rejectedA;
+  assert.equal(limiterInternals.queue.length, 1, "the cancelled caller left the queue");
+  gates.shift()!(); // one slot frees: it goes to b, not to the cancelled a
+  await b;
+  assert.deepEqual(ran, ["b"]);
+  gates.forEach((g) => g());
+  await Promise.all(holders);
+  assert.equal(limiterInternals.active, 0, "no slot leaked");
+  const t0 = Date.now();
+  assert.equal(await limiter.run(async () => "ok"), "ok");
+  assert.ok(Date.now() - t0 < 200, "a new job starts at once");
+});
+
+test("Semaphore: an already-aborted signal rejects at once without calling fn, and a slot handed over just before an abort is used", async () => {
+  let called = false;
+  await assert.rejects(limiter.run(async () => void (called = true), AbortSignal.abort()), isAbortError);
+  assert.equal(called, false);
+  assert.equal(limiterInternals.active, 0);
+
+  const max = limiterInternals.max;
+  const gates: (() => void)[] = [];
+  const holders = Array.from({ length: max }, () => limiter.run(() => new Promise<void>((r) => gates.push(r))));
+  const ac = new AbortController();
+  let ranW = false;
+  const w = limiter.run(async () => void (ranW = true), ac.signal);
+  gates.shift()!(); // the slot is handed to w in the same turn ...
+  await pause(0);
+  ac.abort(); // ... so aborting now is fn's business, not the queue's
+  await w;
+  assert.equal(ranW, true);
+  gates.forEach((g) => g());
+  await Promise.all(holders);
+  assert.equal(limiterInternals.active, 0, "active did not drift");
+});
+
+test("exec: an already-aborted signal never spawns", async () => {
+  await assert.rejects(
+    exec("clipsfarm-no-such-program", [], undefined, undefined, AbortSignal.abort()),
+    (e: Error & { aborted?: boolean }) => e.aborted === true && e.message === "clipsfarm-no-such-program was cancelled",
+  );
+});
+
+/** Waits for a file to appear (a child's "I am ready" signal). */
+async function appears(file: string): Promise<void> {
+  for (let i = 0; i < 200 && !existsSync(file); i++) await pause(25);
+  assert.ok(existsSync(file), `${file} never appeared`);
+}
+
+test("exec: aborting a child that ignores SIGTERM kills it after the grace period and rejects with aborted", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-exec-abort-"));
+  const pidFile = join(dir, "child.pid");
+  const script = `process.on('SIGTERM',()=>{}); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(()=>{},1000)`;
+  const ac = new AbortController();
+  const run = exec(process.execPath, ["-e", script], undefined, 150, ac.signal);
+  const outcome = run.then(
+    () => assert.fail("it should reject"),
+    (e: Error & { aborted?: boolean }) => e,
+  );
+  let pid = 0;
+  try {
+    await appears(pidFile);
+    pid = Number(readFileSync(pidFile, "utf8"));
+    const t0 = Date.now();
+    ac.abort();
+    const e = await outcome;
+    assert.equal(e.aborted, true);
+    assert.equal(e.message, `${process.execPath} was cancelled`);
+    assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    assert.throws(() => process.kill(pid, 0), "the child is gone when the call has settled");
+  } finally {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* gone already */
+    }
+  }
+});
+
+test("exec: a child that exits at once while a grandchild holds the pipes is not waited for past the time limit", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipsfarm-exec-exited-"));
+  const pidFile = join(dir, "grandchild.pid");
+  const child = [
+    "const { spawn } = require('node:child_process');",
+    "const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], { stdio: 'inherit' });",
+    `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));`,
+    "g.unref();",
+  ].join(" ");
+  const t0 = Date.now();
+  try {
+    await assert.rejects(exec(process.execPath, ["-e", child], 200, 100), (e: Error & { timedOut?: boolean }) => e.timedOut === true);
+    assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms; the grandchild holds the pipes for 2000 ms`);
+  } finally {
+    try {
+      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+    } catch {
+      /* not started, or already gone */
+    }
+  }
+});
+
+test("exec: the abort listener is removed when the call settles", async () => {
+  const ac = new AbortController();
+  assert.equal(await exec(process.execPath, ["-e", "process.stdout.write('ok')"], undefined, undefined, ac.signal), "ok");
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  await assert.rejects(exec(process.execPath, ["-e", "process.exit(3)"], undefined, undefined, ac.signal), /exited 3/);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0, "also after a failure");
+});
+
+test("withRetry: no further attempt and no back-off wait once the signal has aborted", async () => {
+  const ac = new AbortController();
+  let attempts = 0;
+  const t0 = Date.now();
+  await assert.rejects(
+    withRetry(async () => {
+      attempts++;
+      ac.abort();
+      throw new Error("boom");
+    }, ac.signal),
+    /boom/,
+  );
+  assert.equal(attempts, 1);
+  assert.ok(Date.now() - t0 < 300, "no back-off wait");
+
+  // Aborted during the back-off wait: the wait ends and the last error is thrown.
+  const ac2 = new AbortController();
+  let attempts2 = 0;
+  const t1 = Date.now();
+  const run = withRetry(async () => {
+    attempts2++;
+    throw new Error("again");
+  }, ac2.signal);
+  const rejected = assert.rejects(run, /again/);
+  await pause(50);
+  ac2.abort();
+  await rejected;
+  assert.equal(attempts2, 1);
+  assert.ok(Date.now() - t1 < 600, `took ${Date.now() - t1} ms; the first back-off is at least 1000 ms`);
+});
+
+test("ytdlp: a cancelled call fails at once and is not taken for YouTube breakage, so it never starts the self-repair", async () => {
+  const e = await ytdlp(["-J", "https://example.invalid/"], undefined, AbortSignal.abort()).then(
+    () => assert.fail("it should reject"),
+    (err: Error & { aborted?: boolean }) => err,
+  );
+  assert.equal(e.aborted, true);
+  assert.equal(e.message, "yt-dlp was cancelled");
+  assert.equal(isYtdlpBreakage(e), false);
+});
+
+test("killTree sends the given signal to the child (and SIGTERM by default) on platforms other than Windows", { skip: process.platform === "win32" }, async () => {
+  for (const [signal, expected] of [["SIGKILL", "SIGKILL"], [undefined, "SIGTERM"]] as const) {
+    const p = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const exited = new Promise<string | null>((resolve) => p.once("exit", (_code, sig) => resolve(sig)));
+    await pause(50);
+    killTree(p, signal);
+    assert.equal(await exited, expected);
+  }
+});

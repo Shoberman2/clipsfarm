@@ -490,12 +490,12 @@ export interface LiveDeps {
   /** Stream metadata; `fresh` asks YouTube again (expired URLs). */
   getInfo(url: string, fresh?: boolean): Promise<RawInfo>;
   /** Fresh metadata from YouTube that leaves the cached metadata (the one the cutter reads) alone. */
-  peekInfo(url: string): Promise<RawInfo>;
+  peekInfo(url: string, signal?: AbortSignal): Promise<RawInfo>;
   /** Makes `info` the cached metadata for the stream. */
   adoptInfo(url: string, info: RawInfo): void;
-  fetchPlaylist(url: string): Promise<HlsSegment[]>;
+  fetchPlaylist(url: string, signal?: AbortSignal): Promise<HlsSegment[]>;
   /** Words of the audio in these (consecutive) segments, in seconds from the start of the first. Throws when whisper is missing. */
-  transcribe(segs: HlsSegment[]): Promise<Word[]>;
+  transcribe(segs: HlsSegment[], signal?: AbortSignal): Promise<Word[]>;
   pickAI(title: string, segs: TranscriptSegment[], durationSec: number, count: number, clipSec: number, signal?: AbortSignal): Promise<AIPicks>;
   hasClaude(): Promise<boolean>;
   cutClip(job: ClipJob, outDir: string): Promise<ClipResult>;
@@ -519,14 +519,15 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function transcribeSegments(segs: HlsSegment[]): Promise<Word[]> {
+/** `signal` ends the whole call: it leaves the queue, stops the downloads and the ffmpeg and whisper children. */
+async function transcribeSegments(segs: HlsSegment[], signal?: AbortSignal): Promise<Word[]> {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-live-"));
   try {
     const file = path.join(tmp, "window.ts");
     const words = await limiter.run(async () => {
-      await downloadSegments(segs, file);
-      return transcribeLocal(file);
-    });
+      await downloadSegments(segs, file, signal);
+      return transcribeLocal(file, undefined, signal);
+    }, signal);
     if (!words) throw new Error(WHISPER_MISSING);
     return words;
   } finally {
@@ -539,7 +540,8 @@ export const realDeps: LiveDeps = {
     if (fresh) forgetRawInfo(url);
     return getRawInfo(url);
   },
-  peekInfo: (url) => limiter.run(() => withRetry(() => ytdlp(["-J", "--no-playlist", "--no-warnings", url]))).then((s) => JSON.parse(s) as RawInfo),
+  peekInfo: (url, signal) =>
+    limiter.run(() => withRetry(() => ytdlp(["-J", "--no-playlist", "--no-warnings", url], undefined, signal), signal), signal).then((s) => JSON.parse(s) as RawInfo),
   adoptInfo: primeRawInfo,
   fetchPlaylist,
   transcribe: transcribeSegments,
@@ -778,6 +780,8 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
   let failedClips = 0;
   let stopReason: string | undefined;
   let phase: "listening" | "draining" | "stopped" = "listening";
+  /** When the follow started finishing: the drain deadline counts from here. */
+  let drainStart = 0;
   let wake: (() => void) | undefined;
   let nextAiAt = startedAtMs + aiEverySec * 1000;
   let aiBusy = false;
@@ -824,9 +828,13 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
   };
 
   // Runs a network or whisper call with a time limit (measured with deps.sleep). While listening it also gives way
-  // to a stop request. The timer starts after one turn of the event loop, so a call that returns at once never starts it.
-  const bounded = <T>(work: () => Promise<T>, limitMs: number, what: string): Promise<T> =>
+  // to a stop request. `work` gets a signal that is aborted when the limit passes, when a stop request interrupts it
+  // and when it settles, so the abandoned call really stops (and frees its queue slot). A call made while draining
+  // gets at most the time left until the drain deadline (and at least a second). The timer starts after one turn
+  // of the event loop, so a call that returns at once never starts it.
+  const bounded = <T>(work: (signal: AbortSignal) => Promise<T>, normalLimitMs: number, what: string): Promise<T> =>
     new Promise<T>((resolve, reject) => {
+      const limitMs = phase === "draining" ? Math.max(1000, Math.min(normalLimitMs, DRAIN_MAX_MS - (deps.now() - drainStart))) : normalLimitMs;
       const ac = new AbortController();
       let over = false;
       let timer: NodeJS.Immediate | undefined;
@@ -849,7 +857,7 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
       });
       let p: Promise<T>;
       try {
-        p = work();
+        p = work(ac.signal);
       } catch (e) {
         p = Promise.reject(e);
       }
@@ -986,12 +994,12 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
   async function readPlaylist(): Promise<HlsSegment[] | "ended"> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return clock.stamp(await bounded(() => deps.fetchPlaylist(fmt.url), FETCH_LIMIT_MS, "The playlist request"));
+        return clock.stamp(await bounded((signal) => deps.fetchPlaylist(fmt.url, signal), FETCH_LIMIT_MS, "The playlist request"));
       } catch (e) {
         if (attempt === 0 && /HTTP (403|404|410)\b/.test(errMsg(e))) {
           // The stream's URLs expire: ask again. A stream that is over must not replace the cached
           // metadata (the cutter refuses wall-clock times once it says "not live"), so only live metadata is adopted.
-          const fresh = await bounded(() => deps.peekInfo(opts.url), PEEK_LIMIT_MS, "The metadata lookup");
+          const fresh = await bounded((signal) => deps.peekInfo(opts.url, signal), PEEK_LIMIT_MS, "The metadata lookup");
           if (!isLive(fresh)) return "ended";
           deps.adoptInfo(opts.url, fresh);
           info = fresh;
@@ -1021,7 +1029,7 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     if (skipped) warn(`Fell behind: skipped about ${Math.round(skipped)}s of audio that was not transcribed.`);
     const context = lastSeq === undefined ? [] : playlist.filter((s) => s.seq >= fresh[0].seq - CONTEXT_SEGMENTS && s.seq < fresh[0].seq);
     const window = [...context, ...fresh];
-    const rel = await bounded(() => deps.transcribe(window), TRANSCRIBE_LIMIT_MS, "Transcription");
+    const rel = await bounded((signal) => deps.transcribe(window, signal), TRANSCRIBE_LIMIT_MS, "Transcription");
     const base = window[0].pdt!;
     const windowEnd = segEnd(window[window.length - 1]);
     lastSeq = fresh[fresh.length - 1].seq;
@@ -1072,7 +1080,8 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
       message: `Following "${info.title}" for ${minutes} min, listening ${fmt.audioOnly ? "to its audio" : "to its smallest video rendition"}${phrases.length ? ` for ${phrases.map((p) => `"${p.text}"`).join(", ")}` : ""}${ai ? `${phrases.length ? " and" : ""} for strong moments (AI)` : ""}.`,
     });
     let failures = 0;
-    let drainStart = 0;
+    /** Set once per stall, so a lookup that keeps failing is reported once, not on every turn. */
+    let stallWarned = false;
     while (true) {
       const t0 = deps.now();
       if (phase === "listening") {
@@ -1084,6 +1093,14 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
           drainStart = t0;
         }
       }
+      // Draining: nothing waiting means nothing left to read for, and a deadline that has passed must not be overrun by another read.
+      if (phase === "draining") {
+        if (planner.waiting === 0) break;
+        if (deps.now() - drainStart >= DRAIN_MAX_MS) {
+          dispatch(true);
+          break;
+        }
+      }
       try {
         const playlist = await readPlaylist();
         let ended = playlist === "ended";
@@ -1093,12 +1110,21 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
           edgeMs = segEnd(last);
           edgeAt = deps.now();
           const still = stall.seen(last.seq, edgeAt);
-          if (still >= STALL_CHECK_MS) {
-            // Look at the stream's metadata without replacing the cached copy, which the cutter reads.
-            const fresh = await bounded(() => deps.peekInfo(opts.url), PEEK_LIMIT_MS, "The metadata lookup").catch((e) => {
-              if (e instanceof Interrupted) throw e;
-              return undefined;
-            });
+          if (still < STALL_CHECK_MS) stallWarned = false;
+          else {
+            // Look at the stream's metadata without replacing the cached copy, which the cutter reads. A stall
+            // that has lasted long enough ends the stream whatever the metadata says, so it is not asked.
+            const fresh =
+              still >= STALL_END_MS
+                ? undefined
+                : await bounded((signal) => deps.peekInfo(opts.url, signal), PEEK_LIMIT_MS, "The metadata lookup").catch((e) => {
+                    if (e instanceof Interrupted) throw e;
+                    if (!stallWarned) {
+                      stallWarned = true;
+                      warn(`Could not check whether the stream is still live: ${errMsg(e)}`);
+                    }
+                    return undefined;
+                  });
             if ((fresh && !isLive(fresh)) || still >= STALL_END_MS) {
               // The stream is over. Cut what is waiting now, while the cached metadata still says live.
               ended = true;

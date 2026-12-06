@@ -483,3 +483,105 @@ test("taste store: many concurrent updates leave a valid file with every update 
   assert.deepEqual(entries.map((e) => e.id).sort(), Array.from({ length: n }, (_, i) => `c${i}`).sort());
   assert.deepEqual(readdirSync(home).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock")), []);
 });
+
+// ---------- round 5 ----------
+
+test("withLock: an old unknown entry that cannot be removed makes the caller sleep between turns, then time out", async () => {
+  const clock = { t: NOW };
+  const m = memFs(clock);
+  const lock = path.join(D, "u.lock");
+  m.dirs.set(lock, { mtime: OLD, files: new Set(["owner"]) }); // the round-2 format: unknown, and old
+  let sleeps = 0;
+  let removals = 0;
+  const io: Partial<LockIo> = {
+    ...m.io,
+    ...sleepClock(clock),
+    sleep: async (ms) => {
+      sleeps++;
+      clock.t += ms;
+      await new Promise((r) => setImmediate(r));
+    },
+    rmrf: async () => {
+      removals++;
+      throw fsError("EPERM");
+    },
+  };
+  let ran = false;
+  await assert.rejects(withLock(D, "u", async () => void (ran = true), io), /Timed out waiting for/);
+  assert.equal(ran, false);
+  assert.ok(removals > 1, "it kept trying to remove it");
+  assert.ok(sleeps >= removals - 1 && sleeps > 50, `${sleeps} sleeps for ${removals} removal attempts: it must not spin`);
+});
+
+/** The windows flag is set explicitly: the tests mean the same on every platform. */
+const winIo = (clock: { t: number }, m: ReturnType<typeof memFs>, windows: boolean, sleeps: { n: number }): Partial<LockIo> => ({
+  ...m.io,
+  ...sleepClock(clock),
+  sleep: async (ms) => {
+    sleeps.n++;
+    clock.t += ms;
+    await new Promise((r) => setImmediate(r));
+  },
+  windows,
+});
+
+test("withLock on Windows: EPERM from mkdir twice is waited out and the lock is taken", async () => {
+  const clock = { t: NOW };
+  const m = memFs(clock);
+  const sleeps = { n: 0 };
+  let tries = 0;
+  const io = { ...winIo(clock, m, true, sleeps), mkdir: async (p: string) => (++tries <= 2 ? Promise.reject(fsError(["EPERM", "EACCES"][tries - 1])) : m.io.mkdir(p)) };
+  let ran = false;
+  await withLock(D, "w1", async () => void (ran = true), io);
+  assert.equal(ran, true);
+  assert.equal(tries, 3);
+  assert.equal(sleeps.n, 2, "it slept between the busy turns");
+});
+
+test("withLock on Windows: a mkdir that always fails with EPERM ends with that error after the wait limit", async () => {
+  const clock = { t: NOW };
+  const m = memFs(clock);
+  const sleeps = { n: 0 };
+  const io = { ...winIo(clock, m, true, sleeps), mkdir: async () => Promise.reject(fsError("EBUSY")) };
+  await assert.rejects(withLock(D, "w2", async () => {}, io), (e: Error & { code?: string }) => e.code === "EBUSY" && !/Timed out/.test(e.message));
+  assert.ok(sleeps.n > 50, `${sleeps.n} sleeps`);
+  assert.ok(clock.t - NOW >= 10_000, "it waited the full limit first");
+});
+
+test("withLock on Windows: EPERM from the owner-file write is waited out, and when it never stops it ends with that error", async () => {
+  {
+    const clock = { t: NOW };
+    const m = memFs(clock);
+    const sleeps = { n: 0 };
+    let writes = 0;
+    const io = { ...winIo(clock, m, true, sleeps), writeFile: async (p: string, t: string) => (++writes <= 2 ? Promise.reject(fsError("EPERM")) : m.io.writeFile(p)) };
+    let ran = false;
+    await withLock(D, "w3", async () => void (ran = true), io);
+    assert.equal(ran, true);
+    assert.equal(writes, 3);
+    assert.equal(sleeps.n, 2);
+    assert.equal(m.dirs.has(path.join(D, "w3.lock")), false, "the lock was released");
+  }
+  {
+    const clock = { t: NOW };
+    const m = memFs(clock);
+    const sleeps = { n: 0 };
+    const io = { ...winIo(clock, m, true, sleeps), writeFile: async () => Promise.reject(fsError("EPERM")) };
+    await assert.rejects(withLock(D, "w4", async () => {}, io), (e: Error & { code?: string }) => e.code === "EPERM" && !/Timed out/.test(e.message));
+    assert.ok(sleeps.n > 50, `${sleeps.n} sleeps`);
+    assert.equal(m.dirs.has(path.join(D, "w4.lock")), false, "no empty lock directory was left behind");
+  }
+});
+
+test("withLock off Windows: the first EPERM from mkdir or the owner write is thrown at once", async () => {
+  for (const op of ["mkdir", "writeFile"] as const) {
+    const clock = { t: NOW };
+    const m = memFs(clock);
+    const sleeps = { n: 0 };
+    let calls = 0;
+    const io = { ...winIo(clock, m, false, sleeps), [op]: async () => (calls++, Promise.reject(fsError("EPERM"))) };
+    await assert.rejects(withLock(D, "w5", async () => {}, io), (e: Error & { code?: string }) => e.code === "EPERM");
+    assert.equal(calls, 1);
+    assert.equal(sleeps.n, 0);
+  }
+});

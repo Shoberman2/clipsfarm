@@ -2,6 +2,9 @@ import { test } from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { buildPickPrompt, chunkSegments, cleanHook, finishPicks, maxClipSec, MIN_SCORE, parsePicks, pickFromTranscript, pickWithAI, runClaude, selectBest, snapToWords, trimLeadingFiller } from "../src/pick.js";
 
 const segs = Array.from({ length: 120 }, (_, i) => ({
@@ -319,3 +322,59 @@ for (const how of ["abort", "time limit"] as const) {
     }
   });
 }
+
+// Windows only (it cannot run on the machine that wrote it; Windows CI runs it): `runClaude` starts `claude.cmd`
+// through a shell. Cancelling must end the program the shell started too, not just the shell.
+test("runClaude on Windows: cancelling ends the program a shell started, not only the shell", { skip: process.platform !== "win32" }, async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-tree-"));
+  const grandchildJs = path.join(dir, "grandchild.js");
+  const childJs = path.join(dir, "child.js");
+  writeFileSync(grandchildJs, "console.log(process.pid); setInterval(() => {}, 1000);");
+  writeFileSync(childJs, `require("node:child_process").spawn(process.execPath, [${JSON.stringify(grandchildJs)}], { stdio: "inherit" }); setInterval(() => {}, 1000);`);
+  let grandchildPid = 0;
+  let sawPid!: () => void;
+  const pidSeen = new Promise<void>((resolve) => (sawPid = resolve));
+  const launch = () => {
+    const p = spawn(`"${process.execPath}" "${childJs}"`, { stdio: ["pipe", "pipe", "pipe"], shell: true, windowsHide: true });
+    let text = "";
+    p.stdout!.on("data", (d) => {
+      text += d;
+      const m = /(\d+)\s/.exec(text);
+      if (m && !grandchildPid) {
+        grandchildPid = Number(m[1]);
+        sawPid();
+      }
+    });
+    return p;
+  };
+  const ac = new AbortController();
+  try {
+    const run = runClaude("hello", 60_000, ac.signal, launch, 1000);
+    const outcome = run.then(
+      () => assert.fail("it should reject"),
+      (e: Error) => e,
+    );
+    await Promise.race([pidSeen, new Promise((_, reject) => setTimeout(() => reject(new Error("the grandchild never printed its pid")), 15_000))]);
+    ac.abort();
+    assert.match((await outcome).message, /cancelled/);
+    // taskkill is asynchronous: give the grandchild a moment to disappear.
+    let alive = true;
+    for (let i = 0; i < 100 && alive; i++) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, `the grandchild (pid ${grandchildPid}) is still running`);
+  } finally {
+    if (grandchildPid) {
+      try {
+        process.kill(grandchildPid, "SIGKILL");
+      } catch {
+        /* gone */
+      }
+    }
+  }
+});
