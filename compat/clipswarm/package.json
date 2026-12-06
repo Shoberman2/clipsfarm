@@ -1,0 +1,32 @@
+{
+  "name": "clipswarm",
+  "version": "0.3.0",
+  "description": "Renamed to clipsfarm. This package forwards to it so existing installs keep working.",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "bin": {
+    "clipswarm": "cli.js"
+  },
+  "files": [
+    "cli.js",
+    "index.js",
+    "index.d.ts"
+  ],
+  "dependencies": {
+    "clipsfarm": "*"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shoberman2/clipsfarm.git",
+    "directory": "compat/clipswarm"
+  },
+  "homepage": "https://github.com/Shoberman2/clipsfarm#readme",
+  "bugs": {
+    "url": "https://github.com/Shoberman2/clipsfarm/issues"
+  }
+}
