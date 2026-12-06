@@ -7,6 +7,7 @@ import { renderViral, transcribeLocal, WHISPER_MODEL } from "./viral.js";
 import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix } from "./captions.js";
 import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
+import { ffmpegLocation, hasTool, healYtdlp, isToolName, resolveTool } from "./tools.js";
 
 export interface ClipJob {
   url: string;
@@ -187,11 +188,14 @@ export function resolveCommand(bin: string): string | undefined {
   return undefined;
 }
 
-export const hasCommand = (bin: string) => resolveCommand(bin) !== undefined;
+/** yt-dlp, ffmpeg and ffprobe also count when clipsfarm keeps its own copy (see tools.ts). */
+export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : resolveCommand(bin) !== undefined);
 
-export function exec(cmd: string, args: string[]): Promise<string> {
+export async function exec(cmd: string, args: string[]): Promise<string> {
+  // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
+  const bin = isToolName(cmd) ? await resolveTool(cmd) : cmd;
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     p.stdout.on("data", (d) => (out += d));
@@ -201,11 +205,8 @@ export function exec(cmd: string, args: string[]): Promise<string> {
     );
     p.on("close", (code) => {
       if (code === 0) return resolve(out);
-      let msg = `${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`;
-      // YouTube breaks old yt-dlp versions regularly; this is by far the most common failure.
-      if (cmd === "yt-dlp" && /403|ffmpeg exited|Sign in to confirm|nsig/i.test(err))
-        msg += " — try updating yt-dlp (`yt-dlp -U`, `brew upgrade yt-dlp`, or `pip install -U yt-dlp`).";
-      reject(new Error(msg));
+      // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
+      reject(Object.assign(new Error(`${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`), { stderr: err }));
     });
   });
 }
@@ -231,11 +232,21 @@ let jsRuntimeArgs: Promise<string[]> | undefined;
  * Deno by default. Node is always present when clipsfarm runs, so offer it.
  */
 export function ytdlp(args: string[]): Promise<string> {
-  jsRuntimeArgs ??= exec("yt-dlp", ["--help"]).then(
-    (help) => (help.includes("--js-runtimes") ? ["--js-runtimes", `node:${process.execPath}`] : []),
-    () => [],
+  // YouTube breaks old yt-dlp versions regularly. healYtdlp updates the managed copy and retries once.
+  return healYtdlp(
+    () => {
+      jsRuntimeArgs ??= exec("yt-dlp", ["--help"]).then(
+        (help) => (help.includes("--js-runtimes") ? ["--js-runtimes", `node:${process.execPath}`] : []),
+        () => [],
+      );
+      return jsRuntimeArgs.then(async (extra) => {
+        // yt-dlp finds ffmpeg only on PATH: point it at clipsfarm's managed copy when that is the one in use.
+        const ff = await ffmpegLocation(!args.includes("-J") && !args.includes("--flat-playlist"));
+        return exec("yt-dlp", [...extra, ...(ff ? ["--ffmpeg-location", ff] : []), ...args]);
+      });
+    },
+    () => (jsRuntimeArgs = undefined), // a different yt-dlp may support different flags
   );
-  return jsRuntimeArgs.then((extra) => exec("yt-dlp", [...extra, ...args]));
 }
 
 // ---------- video info + transcript ----------

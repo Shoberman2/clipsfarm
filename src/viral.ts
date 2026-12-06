@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import opentype from "opentype.js";
 import { Resvg } from "@resvg/resvg-js";
 import { exec, hasCommand, withRetry, ytdlp, type Word } from "./core.js";
+import { mediaInfo } from "./tools.js";
 import { configEnv } from "./env.js";
 import { dropNonSpeech } from "./captions.js";
 
@@ -270,6 +271,8 @@ export function videoEncoder(): Promise<string[]> {
 }
 
 async function probe(file: string): Promise<{ width: number; height: number; duration: number; hasAudio: boolean }> {
+  // No ffprobe (clipsfarm does not download it): read the same facts from `ffmpeg -i`.
+  if (!hasCommand("ffprobe")) return mediaInfo(file);
   const out = JSON.parse(
     await exec("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", file]),
   ) as { streams: { codec_type: string; width?: number; height?: number }[]; format: { duration: string } };
