@@ -348,7 +348,7 @@ function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: S
     hasClaude: async () => true,
     cutClip: async (job) => {
       jobs.push({ job, at: now, edge: edgeAt(now) });
-      return { ok: true, job, path: path.join("/clips", `clip${jobs.length}.mp4`), elapsedMs: 5 };
+      return { ok: true, job, path: `/clips/clip${jobs.length}.mp4`, elapsedMs: 5 };
     },
     record: async (c) => {
       recorded.push({ clip: c.clip, note: c.note, watchId: c.watchId, videoId: c.videoId });
