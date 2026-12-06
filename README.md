@@ -328,6 +328,8 @@ Review clips on a small page that runs on your computer:
 clipsfarm review              # opens the page in your browser; Ctrl+C stops it
 ```
 
+<img src="docs/review.png" alt="The clipsfarm review page: one clip, why it was picked, its post text, and Keep and Kill buttons" width="760">
+
 It shows one clip at a time, with why it was picked and what viewers flagged there. Press **K** to keep, **X** to kill, **Space** to play, **Z** to undo. A short reason ("too slow to start") is saved with your choice. On the Kept tab, add the link where you posted a clip and clipsfarm reads its public view count (YouTube, TikTok, Instagram, X and others), so the picker can see what actually got views. Clips from watches and live follows show up by themselves.
 
 The page listens only on `127.0.0.1`, its address contains a random token, and it makes no request to anything outside your computer. Dark mode is in Settings.
