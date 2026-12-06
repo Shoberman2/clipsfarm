@@ -76,29 +76,40 @@ function launchClaude(): ChildProcess {
 const KILL_AFTER_MS = 5000;
 
 /**
- * Runs one prompt through `claude -p`. When `signal` aborts, the child is stopped (SIGTERM, then
- * SIGKILL if it is still there 5 s later) and the promise rejects at once with "cancelled".
- * An already-aborted signal never starts a child. `launch` is for tests.
+ * Runs one prompt through `claude -p`. When `signal` aborts, or `timeoutMs` passes, the child is stopped
+ * (SIGTERM, then SIGKILL if it is still there `killAfterMs` later) and the promise rejects ("cancelled" or
+ * "timed out") only once the child has exited, so a caller that awaits it knows the process is gone.
+ * An already-aborted signal never starts a child. `launch` and `killAfterMs` are for tests.
  */
-export function runClaude(prompt: string, timeoutMs: number, signal?: AbortSignal, launch: () => ChildProcess = launchClaude): Promise<string> {
+export function runClaude(
+  prompt: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  launch: () => ChildProcess = launchClaude,
+  killAfterMs = KILL_AFTER_MS,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("claude was cancelled before it started"));
     const p = launch();
     let out = "";
     let err = "";
     let exited = false;
-    const timer = setTimeout(() => {
-      p.kill("SIGTERM");
-      reject(new Error(`claude timed out after ${timeoutMs / 1000}s`));
-    }, timeoutMs);
-    const onAbort = () => {
+    /** Set once we stop the child on purpose; the promise then rejects with this when the child has exited. */
+    let stopping: Error | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stop = (why: Error) => {
+      if (stopping) return;
+      stopping = why;
       clearTimeout(timer);
+      if (exited) return reject(why);
       p.kill("SIGTERM");
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
         if (!exited) p.kill("SIGKILL");
-      }, KILL_AFTER_MS).unref();
-      reject(new Error("claude was cancelled"));
+      }, killAfterMs);
+      killTimer.unref();
     };
+    const timer = setTimeout(() => stop(new Error(`claude timed out after ${timeoutMs / 1000}s`)), timeoutMs);
+    const onAbort = () => stop(new Error("claude was cancelled"));
     signal?.addEventListener("abort", onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
@@ -107,12 +118,23 @@ export function runClaude(prompt: string, timeoutMs: number, signal?: AbortSigna
     p.stdout?.on("data", (d) => (out += d));
     p.stderr?.on("data", (d) => (err += d));
     p.on("error", (e) => {
+      clearTimeout(killTimer);
       cleanup();
       reject(e);
     });
+    p.on("exit", () => {
+      exited = true;
+      clearTimeout(killTimer);
+      if (stopping) {
+        cleanup();
+        reject(stopping);
+      }
+    });
     p.on("close", (code) => {
       exited = true;
+      clearTimeout(killTimer);
       cleanup();
+      if (stopping) return reject(stopping);
       if (code !== 0) return reject(new Error(`claude exited ${code}: ${err.trim().slice(-300)}`));
       try {
         const parsed = JSON.parse(out) as { result?: string; is_error?: boolean };
@@ -122,7 +144,6 @@ export function runClaude(prompt: string, timeoutMs: number, signal?: AbortSigna
         resolve(out);
       }
     });
-    p.on("exit", () => (exited = true));
     p.stdin?.end(prompt);
   });
 }

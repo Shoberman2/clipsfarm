@@ -355,10 +355,10 @@ function world(o: { startNow: number; lagMs?: number; endsAt?: number; speech: S
       await watch.addInboxClip({ watchId: c.watchId, videoId: c.videoId, url: c.url, title: c.title, channel: c.channel, foundAt: new Date(now).toISOString() }, c.clip, c.note);
     },
     now: () => now,
-    sleep: async (ms) => {
-      now += ms;
-      // Let real I/O (the inbox file) make progress between fake polls.
+    sleep: async (ms, signal) => {
+      // Let real I/O (the inbox file) make progress between fake polls. Like a real sleep, one that is aborted first does not run its time out.
       await new Promise((r) => setTimeout(r, 3));
+      if (!signal?.aborted) now += ms;
     },
     whisperReady: () => true,
   };
@@ -787,6 +787,129 @@ test("a cut that never finishes does not hold stop() for more than 5 minutes", a
   assert.equal(h.status().reason, "time is up");
   assert.ok(h.status().warnings.some((x) => /1 clip was still being cut when the follow stopped; they may still finish\./.test(x)), h.status().warnings.join(" | "));
   assert.ok(w.clock() - (T0 + 130_000 + 240_000) >= 295_000 && w.clock() - (T0 + 130_000 + 240_000) < 330_000, `waited ${(w.clock() - (T0 + 370_000)) / 1000}s`);
+});
+
+test("at the end of a stream without wall-clock times the offsets do not depend on how long the metadata lookup took", async () => {
+  const offsets: { start: unknown; end: unknown }[] = [];
+  for (const lookupMs of [0, 12_000]) {
+    const endsAt = T0 + 200_000;
+    const w = world({ startNow: T0 + 150_000, endsAt, pdt: false, speech: [{ at: endsAt - 2000, words: ["Thank", "you", "all."] }] });
+    (w.info as { id: string }).id = `no-pdt-end-${lookupMs}`;
+    // The lookup that finds the stream over takes lookupMs of (fake) time; the stream's edge did not move meanwhile.
+    const peekInfo = async () => {
+      if (lookupMs) await w.deps.sleep!(lookupMs);
+      return w.info;
+    };
+    const h = await live.followLive({ url: "u", phrases: ["thank you"], minutes: 30, outDir: "/clips", deps: { ...w.deps, peekInfo } });
+    await h.done;
+    assert.equal(h.status().reason, "the stream ended");
+    assert.equal(w.jobs.length, 1);
+    offsets.push({ start: w.jobs[0].job.start, end: w.jobs[0].job.end });
+  }
+  assert.equal(typeof offsets[0].start, "number");
+  assert.deepEqual(offsets[1], offsets[0]);
+});
+
+test("stop() during a playlist read that never settles returns, within the drain and cut limits", async () => {
+  const said = T0 + 150_000;
+  const w = world({ startNow: T0 + 130_000, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+  (w.info as { id: string }).id = "hung-read-stop";
+  let hangs = 0;
+  let triggered = false;
+  let stopped: Promise<void> | undefined;
+  let stopAt = 0;
+  let h!: Awaited<ReturnType<typeof live.followLive>>;
+  h = await live.followLive({
+    url: "u",
+    phrases: ["breaking news"],
+    minutes: 60,
+    outDir: "/clips",
+    onEvent: (e) => void (triggered ||= e.type === "trigger"),
+    deps: {
+      ...w.deps,
+      // Once the phrase has been heard (its end has not aired yet), the playlist read hangs for good, and stop() is asked for.
+      fetchPlaylist: async (url) => {
+        if (!triggered) return w.deps.fetchPlaylist!(url);
+        hangs++;
+        if (!stopped) {
+          stopAt = w.clock();
+          stopped = h.stop();
+        }
+        return new Promise<HlsSegment[]>(() => {});
+      },
+    },
+  });
+  const guard = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the follow never stopped")), 5000).unref());
+  await Promise.race([h.done, guard]);
+  await stopped;
+  assert.ok(hangs >= 1);
+  assert.equal(h.status().state, "stopped");
+  assert.equal(h.status().reason, "stopped");
+  assert.ok(w.clock() - stopAt <= 90_000 + 30_000 + 5 * 60_000, `took ${(w.clock() - stopAt) / 1000}s of fake time`);
+  assert.equal(w.jobs.length, 1, "the clip that was waiting is cut when the drain time runs out");
+});
+
+for (const what of ["fetchPlaylist", "transcribe"] as const) {
+  test(`a ${what} that stalls once is cut off after its time limit, retried, and the follow carries on`, async () => {
+    // The phrase comes after the stalled pass, so the follow has to read on to hear it.
+    const said = T0 + 400_000;
+    const w = world({ startNow: T0 + 130_000, speech: [{ at: said, words: ["Breaking", "news", "tonight."] }] });
+    (w.info as { id: string }).id = `stall-once-${what}`;
+    let calls = 0;
+    let stalledAt = 0;
+    const real = w.deps[what]! as (...a: unknown[]) => Promise<unknown>;
+    const h = await live.followLive({
+      url: "u",
+      phrases: ["breaking news"],
+      minutes: 12,
+      outDir: "/clips",
+      deps: {
+        ...w.deps,
+        [what]: async (...a: unknown[]) => {
+          if (++calls === 3) {
+            stalledAt = w.clock();
+            return new Promise(() => {});
+          }
+          return real(...a);
+        },
+      },
+    });
+    await h.done;
+    assert.ok(calls > 3, "it read again after the stall");
+    assert.ok(stalledAt > 0);
+    const st = h.status();
+    assert.equal(st.reason, "time is up");
+    assert.equal(w.jobs.length, 1, st.warnings.join(" | "));
+    assert.equal(st.failed, 0);
+    assert.equal(st.warnings.filter((x) => /Trouble reading the stream \(will retry\): .* timed out after \d+ s/.test(x)).length, 1, st.warnings.join(" | "));
+  });
+}
+
+test("the wait for a stuck cut is one budget per follow: 5 minutes, one warning", async () => {
+  const endsAt = T0 + 200_000;
+  const w = world({ startNow: T0 + 150_000, endsAt, speech: [{ at: endsAt - 6000, words: ["Thank", "you", "all."] }] });
+  (w.info as { id: string }).id = "stuck-cut-once";
+  let cutAt = 0;
+  const h = await live.followLive({
+    url: "u",
+    phrases: ["thank you"],
+    minutes: 30,
+    outDir: "/clips",
+    deps: {
+      ...w.deps,
+      peekInfo: async () => w.info,
+      cutClip: () => {
+        cutAt ||= w.clock();
+        return new Promise<ClipResult>(() => {});
+      },
+    },
+  });
+  await h.done;
+  assert.equal(h.status().reason, "the stream ended");
+  assert.ok(cutAt > 0);
+  const waited = w.clock() - cutAt;
+  assert.ok(waited >= 295_000 && waited < 330_000, `waited ${waited / 1000}s after the cut began`);
+  assert.equal(h.status().warnings.filter((x) => /still being cut/.test(x)).length, 1, h.status().warnings.join(" | "));
 });
 
 test("a start that fails after the reservation gives the id back", async () => {

@@ -286,3 +286,36 @@ test("runClaude: aborting kills the child and rejects at once; an aborted signal
   // pickWithAI hands the signal to every call: with an aborted one it fails before starting anything.
   await assert.rejects(pickWithAI("t", segs, 600, 1, 40, [], [], "", done), /cancelled/);
 });
+
+/** A child that ignores SIGTERM and says "ready" once it does. */
+const stubbornChild = () =>
+  spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000)"], { stdio: ["pipe", "pipe", "pipe"] });
+const gone = (c: ChildProcess) => c.exitCode !== null || c.signalCode !== null;
+
+for (const how of ["abort", "time limit"] as const) {
+  test(`runClaude: on ${how} a child that ignores SIGTERM is killed, and the promise rejects only once it is gone`, async () => {
+    let child!: ChildProcess;
+    let isReady!: () => void;
+    const readyP = new Promise<void>((resolve) => (isReady = resolve));
+    const launch = () => {
+      child = stubbornChild();
+      child.stdout!.once("data", () => isReady());
+      return child;
+    };
+    const ac = new AbortController();
+    const run = runClaude("hello", how === "abort" ? 60_000 : 500, how === "abort" ? ac.signal : undefined, launch, 150);
+    const outcome = run.then(
+      () => assert.fail("it should reject"),
+      (e: Error) => ({ message: e.message, goneWhenRejected: gone(child) }),
+    );
+    try {
+      await readyP;
+      if (how === "abort") ac.abort();
+      const r = await outcome;
+      assert.match(r.message, how === "abort" ? /cancelled/ : /timed out/);
+      assert.equal(r.goneWhenRejected, true, "the child had exited when the promise rejected");
+    } finally {
+      child.kill("SIGKILL"); // never leave it behind, whatever happened
+    }
+  });
+}
