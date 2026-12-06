@@ -30,21 +30,26 @@ OpusClip-style apps decide for you what's "viral". clipsfarm gives **your agent*
 
 ## Install
 
-**1. Dependencies** (Node 20+):
+**1. Node 20 or newer is the only thing you need.**
 
 ```bash
-brew install yt-dlp ffmpeg whisper-cpp     # macOS
-# Linux: pip install -U yt-dlp && sudo apt install ffmpeg   (+ whisper.cpp for live captions)
-npx -y clipsfarm setup                     # checks everything; downloads the caption model (~140MB)
+npx -y clipsfarm setup     # checks everything, fetches what is missing, offers the caption model (~140MB)
 ```
 
-`whisper-cpp` is optional. Without it, everything works, but live-stream clips render without captions.
+clipsfarm needs yt-dlp and ffmpeg, and it gets them itself the first time they are needed (details in [Nothing to install but Node](#nothing-to-install-but-node)). If you already have them, it uses yours:
+
+```bash
+brew install yt-dlp ffmpeg whisper-cpp     # macOS, optional
+# Linux, optional: pip install -U yt-dlp && sudo apt install ffmpeg   (+ whisper.cpp for live captions)
+```
+
+`whisper-cpp` is optional and is the one tool clipsfarm does not fetch. Without it, everything works, but live-stream clips render without captions.
 
 ### Renamed from clipswarm
 
 The project was renamed to clipsfarm in v0.2.0. The old `clipswarm` command, the `CLIPSWARM_*` environment variables and existing `~/.clipswarm` data keep working. New installs should use `clipsfarm`.
 
-> Keep yt-dlp up to date (`yt-dlp -U` / `brew upgrade yt-dlp`). YouTube regularly breaks older versions. This is the #1 cause of failures.
+> YouTube regularly breaks older yt-dlp versions, and that used to be the #1 cause of failures. clipsfarm now notices that kind of error, updates its own yt-dlp and retries. If you manage yt-dlp yourself (`CLIPSFARM_YTDLP`, or `CLIPSFARM_NO_AUTO_INSTALL=1`), keep it up to date with `yt-dlp -U` / `brew upgrade yt-dlp`.
 
 **2. Add it to your AI app:**
 
