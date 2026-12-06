@@ -84,6 +84,8 @@ function layoutFlag(v: string | undefined): "fit" | "stack" | undefined {
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const { pos, flags } = parseArgs(rest);
+  // "clipsfarm review --help" must print the help, never start the server (or a follow, a watch, a render).
+  if ("help" in flags || rest[0] === "-h") return console.log(HELP);
   const outDir = path.resolve(typeof flags.out === "string" ? flags.out : "clips");
   const lang = typeof flags.lang === "string" ? flags.lang : undefined;
 
