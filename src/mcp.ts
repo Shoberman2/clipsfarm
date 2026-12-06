@@ -163,6 +163,16 @@ export async function startMcpServer(defaultOutDir: string) {
                 .optional()
                 .describe('Viral: fix names the captions got wrong, e.g. [{"from": "invidious", "to": "NVIDIA\'s"}]. Case-insensitive whole words; "from" may be several words ("open ai" -> "OpenAI"). Burned-in captions only; they win over autoFix.'),
               autoFix: z.boolean().optional().describe("Viral: automatically fix names the captions misheard, using the video's title, channel and description. Default true; false to turn it off. What was changed is listed in captionFixes."),
+              layout: z
+                .enum(["fit", "stack"])
+                .optional()
+                .describe(
+                  'Viral: "fit" (default) = the whole frame centred on the canvas. "stack" = the whole frame on top (still never cropped) plus a close-up of the speaker below it, captions on the seam. Use it for widescreen talking heads, interviews and podcasts; leave it off for screen recordings, charts and gameplay, where a close-up adds nothing. Falls back to "fit" with a warning for vertical or square videos or when no face is found. The close-up follows faces and who is speaking by itself; check the preview strip and re-render with focus if it is aimed wrong.',
+                ),
+              focus: z
+                .union([z.enum(["left", "center", "right"]), z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) })])
+                .optional()
+                .describe('Viral + layout "stack": aim the close-up by hand and skip face detection. "left" | "center" | "right" = where the speaker stands, or {x, y} as fractions 0..1 of the frame (0,0 = top left) for the centre of the close-up.'),
               precise: z.boolean().optional().describe("Live only: frame-accurate cut (slower re-encode). Default snaps start to a keyframe ≤5s earlier."),
               description: z
                 .string()
