@@ -1,12 +1,12 @@
 {
   "title": "Three moments mission control held its breath",
   "label": "mission-control-breath",
-  "description": "Liftoff and touchdown, seen from mission control: Artemis I, Artemis II and the Mars 2020 landing.",
+  "description": "Liftoff, touchdown and parachutes, in mission control's own words: Artemis I, the Mars 2020 landing and Artemis II's return.",
   "segments": [
     {
       "url": "https://www.youtube.com/watch?v=mYTvg2abusc",
       "start": "0:53",
-      "end": "1:06",
+      "end": "1:05.8",
       "source": "Artemis I, 2022",
       "corrections": [
         {
@@ -20,37 +20,29 @@
         {
           "from": "artemis 1",
           "to": "Artemis I"
-        }
-      ]
-    },
-    {
-      "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
-      "start": "0:27",
-      "end": "0:37.5",
-      "source": "Artemis II, 2026",
-      "corrections": [
-        {
-          "from": "gluster",
-          "to": "booster"
         },
         {
-          "from": "gluester",
-          "to": "booster"
+          "from": "four stage",
+          "to": "Core stage"
         },
         {
-          "from": "looster",
-          "to": "booster"
+          "from": "booster's indignation",
+          "to": "boosters and ignition"
         },
         {
-          "from": "artemis 2",
-          "to": "Artemis II"
+          "from": "artemis one",
+          "to": "Artemis I"
+        },
+        {
+          "from": "artemis1",
+          "to": "Artemis I"
         }
       ]
     },
     {
       "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg",
-      "start": "3:02",
-      "end": "3:18",
+      "start": "2:54.9",
+      "end": "3:10.4",
       "source": "Mars 2020",
       "corrections": [
         {
@@ -66,8 +58,28 @@
           "to": "Touchdown confirmed"
         },
         {
-          "from": "stand",
-          "to": "signs"
+          "from": "tato confirmed",
+          "to": "Touchdown confirmed"
+        }
+      ]
+    },
+    {
+      "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y",
+      "start": "2:34.6",
+      "end": "2:50.4",
+      "source": "Artemis II, 2026",
+      "corrections": [
+        {
+          "from": "and they go to the first",
+          "to": "The first"
+        },
+        {
+          "from": "and he saw her visual two drones out",
+          "to": "And Houston, drogues out"
+        },
+        {
+          "from": "mainshoot",
+          "to": "Main chute"
         }
       ]
     }

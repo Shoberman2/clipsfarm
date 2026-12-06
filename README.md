@@ -4,9 +4,9 @@
 
 **Open-source, agent-native video clipping.** Point any number of AI agents at YouTube videos *or live streams*, and get ready-to-post viral shorts back: 9:16, a hook header, and word-by-word captions. Runs on your machine, with no API keys and no subscription.
 
-<p align="center"><img src="docs/demo.gif" alt="A clipsfarm viral clip: a white header card reading 'Astronauts celebrate July 4th from 250 miles up' above the full video of three astronauts on the ISS, with word-by-word captions below" width="300"></p>
+<p align="center"><img src="docs/demo.gif" alt="A clipsfarm viral clip: a white header card reading 'Earth, from the way to the Moon' above the full video of a crescent Earth seen from the Orion spacecraft, with word-by-word captions below" width="300"></p>
 
-<p align="center"><sub>Made with one command: <code>clipsfarm clip https://youtu.be/75-H-i9ctkE 6 14.4 --viral --title "Astronauts celebrate July 4th from 250 miles up"</code><br>Footage: NASA (public domain). No endorsement implied.</sub></p>
+<p align="center"><sub>Made with one command: <code>clipsfarm clip https://youtu.be/IfRqrrBbT-Y 47.45 52.8 --viral --title "Earth, from the way to the Moon"</code><br>Footage: NASA. No endorsement implied.</sub></p>
 
 ```
 "Get me the 3 best moments from each of these 10 podcasts as shorts"
@@ -23,21 +23,21 @@ Ten real clips, all made with the commands in this README. Click one for the ver
 <table>
 <tr>
 <td align="center" valign="top"><a href="docs/gallery/mars-landing.mp4"><img src="docs/gallery/mars-landing.gif" width="140" alt="The last 20 meters of a Mars landing, with word-by-word captions"></a><br><sub>Radio call-outs fixed with <code>corrections</code></sub></td>
-<td align="center" valign="top"><a href="docs/gallery/for-all-humanity.mp4"><img src="docs/gallery/for-all-humanity.gif" width="140" alt="Artemis II crew and liftoff under the header We are going for all humanity"></a><br><sub>A quote as the header</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/looking-back.mp4"><img src="docs/gallery/looking-back.gif" width="140" alt="A crescent Earth seen from the Orion spacecraft under the header Looking back at all of us"></a><br><sub>A quote as the header</sub></td>
 <td align="center" valign="top"><a href="docs/gallery/moon-up-close.mp4"><img src="docs/gallery/moon-up-close.gif" width="140" alt="The Moon seen from Orion while an astronaut describes it"></a><br><sub>The whole frame, never cropped</sub></td>
 <td align="center" valign="top"><a href="docs/gallery/last-message.mp4"><img src="docs/gallery/last-message.gif" width="140" alt="Orion and the Moon with a blurred background behind the video"></a><br><sub><code>background: "blur"</code></sub></td>
-<td align="center" valign="top"><a href="docs/gallery/closer-to-the-moon.mp4"><img src="docs/gallery/closer-to-the-moon.gif" width="140" alt="Astronauts floating in Orion with blue caption highlights"></a><br><sub><code>accent: "#7CC4FF"</code></sub></td>
+<td align="center" valign="top"><a href="docs/gallery/moon-in-3d.mp4"><img src="docs/gallery/moon-in-3d.gif" width="140" alt="The Moon's surface seen from Orion with blue caption highlights"></a><br><sub><code>accent: "#7CC4FF"</code></sub></td>
 </tr>
 <tr>
-<td align="center" valign="top"><a href="docs/gallery/july-4th-stack.mp4"><img src="docs/gallery/july-4th-stack.gif" width="140" alt="Three astronauts on the space station: the whole frame on top and a close-up of the speaker below"></a><br><sub><code>layout: "stack"</code></sub></td>
-<td align="center" valign="top"><a href="docs/gallery/spaceship-earth.mp4"><img src="docs/gallery/spaceship-earth.gif" width="140" alt="An astronaut speaking to the camera, filling the whole phone screen"></a><br><sub>A vertical source fills the screen</sub></td>
+<td align="center" valign="top"><a href="docs/gallery/moon-speech.mp4"><img src="docs/gallery/moon-speech.gif" width="140" alt="President Kennedy speaking at Rice University in 1962: the whole frame on top and a close-up of the speaker below"></a><br><sub><code>layout: "stack"</code>, aimed with <code>focus</code></sub></td>
+<td align="center" valign="top"><a href="docs/gallery/next-great-voyage.mp4"><img src="docs/gallery/next-great-voyage.gif" width="140" alt="The Artemis II rocket lifting off, filling the whole phone screen"></a><br><sub>A vertical source fills the screen</sub></td>
 <td align="center" valign="top"><a href="docs/gallery/most-replayed.mp4"><img src="docs/gallery/most-replayed.gif" width="140" alt="NASA broadcast graphics as the crew nears the Apollo 13 distance record"></a><br><sub>The most replayed part of a 10-hour broadcast</sub></td>
 <td align="center" valign="top"><a href="docs/gallery/roundup.mp4"><img src="docs/gallery/roundup.gif" width="140" alt="A rocket lifting off with the label Artemis I, 2022 in the corner"></a><br><sub>A roundup: three videos, one short</sub></td>
 <td align="center" valign="top"><a href="docs/gallery/live-from-orbit.mp4"><img src="docs/gallery/live-from-orbit.gif" width="140" alt="Earth seen from the space station"></a><br><sub>Cut from a live stream, 6 seconds after asking</sub></td>
 </tr>
 </table>
 
-<sub>Eight of them are one batch file, <a href="examples/gallery.json"><code>examples/gallery.json</code></a>. The roundup is <a href="examples/roundup.json"><code>examples/roundup.json</code></a>, and the live one is <code>clipsfarm clip https://www.youtube.com/@NASA/live -15 now --viral --title "Earth from the space station, seconds ago"</code>. Footage: NASA (public domain). No endorsement implied.</sub>
+<sub>Eight of them are one batch file, <a href="examples/gallery.json"><code>examples/gallery.json</code></a>. The roundup is <a href="examples/roundup.json"><code>examples/roundup.json</code></a>, and the live one is <code>clipsfarm clip https://www.youtube.com/@NASA/live -15 now --viral --title "Earth from the space station, seconds ago"</code>. Footage: NASA, including its film of President Kennedy's 1962 speech at Rice University. No endorsement implied.</sub>
 
 ## Why clipsfarm
 
@@ -146,11 +146,11 @@ Captions come from YouTube's auto-captions (exact per-word timing) for regular v
 A normal viral clip from a widescreen video fills about a third of the phone screen and leaves the rest black. The `stack` layout uses that space for a second panel: a close-up of whoever is talking. The whole frame is still shown in full on top, so charts, screens and second speakers are never hidden. Captions sit on the seam between the two panels.
 
 ```bash
-clipsfarm clip https://youtu.be/75-H-i9ctkE 6 14.4 --viral --layout stack \
-  --title "Astronauts celebrate July 4th from 250 miles up"
+clipsfarm clip https://youtu.be/WZyRbnpGyzQ 9:13.2 9:21.6 --viral --layout stack --focus 0.52,0.36 \
+  --title '"We choose to go to the Moon"'
 ```
 
-The close-up finds faces by itself. When a shot has several people it follows the one whose mouth moves most, and it re-aims at every camera cut. A speaker who walks across the shot is followed with a smooth pan; one who stays put gets a steady close-up. If the automatic choice is wrong, aim it by hand, which skips face detection:
+That shot has a crowd of faces behind the speaker, so the example aims the close-up by hand with `--focus`. Leave `--focus` off and the close-up finds faces by itself. When a shot has several people it follows the one whose mouth moves most, and it re-aims at every camera cut. A speaker who walks across the shot is followed with a smooth pan; one who stays put gets a steady close-up. If the automatic choice is wrong, aim it by hand, which skips face detection:
 
 ```bash
 clipsfarm clip <url> 6 14.4 --viral --layout stack --focus left        # left | center | right
@@ -299,12 +299,12 @@ Write a job file. The repo has a working one made from NASA footage, [`examples/
 ```json
 {
   "title": "Three moments mission control held its breath",
-  "description": "Liftoff and touchdown, seen from mission control.",
+  "description": "Liftoff, touchdown and parachutes, in mission control's own words.",
   "segments": [
-    { "url": "https://www.youtube.com/watch?v=mYTvg2abusc", "start": "0:53", "end": "1:06", "source": "Artemis I, 2022" },
-    { "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y", "start": "0:27", "end": "0:37.5", "source": "Artemis II, 2026" },
-    { "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg", "start": "3:02", "end": "3:18", "source": "Mars 2020",
-      "corrections": [{ "from": "tengo", "to": "Tango" }, { "from": "stand", "to": "signs" }] }
+    { "url": "https://www.youtube.com/watch?v=mYTvg2abusc", "start": "0:53", "end": "1:05.8", "source": "Artemis I, 2022" },
+    { "url": "https://www.youtube.com/watch?v=4czjS9h4Fpg", "start": "2:54.9", "end": "3:10.4", "source": "Mars 2020",
+      "corrections": [{ "from": "tengo", "to": "Tango" }, { "from": "tato confirmed", "to": "Touchdown confirmed" }] },
+    { "url": "https://www.youtube.com/watch?v=IfRqrrBbT-Y", "start": "2:34.6", "end": "2:50.4", "source": "Artemis II, 2026" }
   ]
 }
 ```
