@@ -299,10 +299,11 @@ test("withLock: two callers meeting an unknown old leftover: the second never re
   let atRmrf = 0;
   let bothAtRmrf!: () => void;
   const bothThere = new Promise<void>((r) => (bothAtRmrf = r));
-  let firstIn!: () => void;
-  const firstEntered = new Promise<void>((r) => (firstIn = r));
-  let leaveFirst!: () => void;
-  const firstLeaves = new Promise<void>((r) => (leaveFirst = r));
+  // Whichever caller takes the lock first is "the first": which of the two that is depends on real file timing.
+  let holderIn!: () => void;
+  const holderEntered = new Promise<void>((r) => (holderIn = r));
+  let leaveHolder!: () => void;
+  const holderLeaves = new Promise<void>((r) => (leaveHolder = r));
   const io: Partial<LockIo> = {
     ...patient,
     ...m.io,
@@ -312,21 +313,30 @@ test("withLock: two callers meeting an unknown old leftover: the second never re
       const mine = ++atRmrf;
       if (mine === 2) bothAtRmrf();
       await bothThere; // both have decided the leftover is stale
-      if (mine === 2) await firstEntered; // the second resumes only once the first holds the lock
+      if (mine === 2) await holderEntered; // the second resumes only once the first holds the lock
       return m.io.rmrf(p);
     },
   };
   const t = tracker();
-  const first = withLock(D, "u", async () => (t.enter(), firstIn(), await firstLeaves, t.leave()), io);
-  const second = withLock(D, "u", async () => (t.enter(), await tick(), t.leave()), io);
-  await firstEntered;
+  let holders = 0;
+  const body = async () => {
+    t.enter();
+    if (++holders === 1) {
+      holderIn();
+      await holderLeaves;
+    } else await tick();
+    t.leave();
+  };
+  const a = withLock(D, "u", body, io);
+  const b = withLock(D, "u", body, io);
+  await holderEntered;
   for (let i = 0; i < 20; i++) await tick();
   assert.equal(t.inside, 1, "only the first is inside");
   assert.equal(m.dirs.get(lock)?.files.size, 1, "the first's lock is intact");
   assert.ok(removed.length >= 2);
   assert.ok(removed.every((p) => p === path.join(lock, "owner")), "only the unknown entry was ever removed, never the directory");
-  leaveFirst();
-  await Promise.all([first, second]);
+  leaveHolder();
+  await Promise.all([a, b]);
   assert.equal(t.ran, 2);
   assert.equal(t.max, 1);
   assert.equal(m.dirs.has(lock), false);
