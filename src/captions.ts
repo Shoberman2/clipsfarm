@@ -1,0 +1,385 @@
+/**
+ * Cleans the words that get burned into a viral clip: removes sound tags,
+ * applies explicit spelling corrections and conservatively fixes names the
+ * captions misheard (YouTube's auto-captions wrote "invidious" for "NVIDIA's").
+ *
+ * Only the burned-in captions are touched. The transcript agents read through
+ * get_transcript / search_transcript is left exactly as YouTube wrote it.
+ * Pure functions, no I/O apart from the lazily loaded common-word list.
+ */
+import { readFileSync } from "node:fs";
+import type { RawInfo, Word } from "./core.js";
+
+export interface Correction {
+  from: string;
+  to: string;
+}
+
+/** A replacement that was applied, so the agent can see it and veto it. */
+export interface CaptionFix {
+  from: string;
+  to: string;
+  count: number;
+  auto: boolean;
+}
+
+/** Internal: a word a correction already rewrote. Automatic fixes never touch it. */
+type FixedWord = Word & { locked?: boolean };
+
+// ---------- a. sound tags ----------
+
+/**
+ * Removes non-speech markers, which can span several word tokens:
+ * "[BLANK_AUDIO]", "[snorts]", "[ __ ]", "(upbeat" + "music)", "♪♪", ">>".
+ * An opener that never closes within a few tokens is treated as ordinary text
+ * rather than swallowing the rest of the clip.
+ */
+export function dropNonSpeech(words: Word[]): Word[] {
+  const MAX_TAG_TOKENS = 12;
+  const out: Word[] = [];
+  let depth = 0;
+  let held: Word[] = [];
+  for (const w of words) {
+    const opens = (w.text.match(/[[(]/g) ?? []).length;
+    const closes = (w.text.match(/[\])]/g) ?? []).length;
+    const inside = depth > 0 || opens > 0;
+    depth = Math.max(0, depth + opens - closes);
+    if (inside) {
+      held.push(w);
+      if (depth === 0) held = []; // the tag closed: drop everything it covered
+      else if (held.length > MAX_TAG_TOKENS) {
+        // Never closed: it was probably a stray bracket in real speech.
+        out.push(...held.map((h) => ({ ...h, text: h.text.replace(/[[\]()]/g, "") })).filter((h) => h.text));
+        held = [];
+        depth = 0;
+      }
+      continue;
+    }
+    // ♪ markers and speaker-change ">>", alone or glued to a word (">>Hello" -> "Hello").
+    const text = w.text.replace(/[♪♫]/g, "").replace(/^>{2,}/, "").trim();
+    if (!text || /^>+$/.test(text)) continue;
+    out.push(text === w.text ? w : { ...w, text });
+  }
+  // A tag left open at the end of the clip is dropped, like a closed one.
+  return out;
+}
+
+// ---------- text helpers ----------
+
+/** Lowercase letters and digits only. */
+export function normalise(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+/** Rough sound-alike key: consonant skeleton of the normalised word. */
+export function skeleton(norm: string): string {
+  return norm
+    .replace(/ph/g, "f")
+    .replace(/ck/g, "k")
+    .replace(/c/g, "k")
+    .replace(/q/g, "k")
+    .replace(/z/g, "s")
+    .replace(/x/g, "ks")
+    .replace(/[aeiouhwy]/g, "")
+    .replace(/(.)\1+/g, "$1");
+}
+
+export function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++)
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** 1 for identical, 0 for nothing in common. */
+export function similarity(a: string, b: string): number {
+  const len = Math.max(a.length, b.length);
+  return len ? 1 - levenshtein(a, b) / len : 1;
+}
+
+interface Parts {
+  lead: string;
+  /** The word without surrounding punctuation or a possessive. */
+  base: string;
+  /** "'s" / "’s" if the word was possessive. */
+  poss: string;
+  /** The word without surrounding punctuation, possessive included. */
+  core: string;
+  trail: string;
+}
+
+function parts(text: string): Parts {
+  const m = /^([^\p{L}\p{N}]*)(.*?)([^\p{L}\p{N}]*)$/su.exec(text)!;
+  const [, lead, core, trail] = m;
+  const p = /^(.+?)(['’]s)$/i.exec(core);
+  return { lead, core, trail, base: p ? p[1] : core, poss: p ? p[2] : "" };
+}
+
+// ---------- b. explicit corrections ----------
+
+/** "a=b;open ai=OpenAI" -> corrections. Undefined when there are none. */
+export function parseFixes(value: string | undefined): { from: string; to: string }[] | undefined {
+  const out = (value ?? "")
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const i = p.indexOf("=");
+      const from = i > 0 ? p.slice(0, i).trim() : "";
+      const to = i > 0 ? p.slice(i + 1).trim() : "";
+      if (!from || !to) throw new Error(`--fix expects "from=to" (e.g. --fix "open ai=OpenAI"); got "${p}"`);
+      return { from, to };
+    });
+  return out.length ? out : undefined;
+}
+
+
+/**
+ * Case-insensitive whole-word replacements that ignore surrounding
+ * punctuation. `from` may be several words; they collapse into one caption
+ * word spanning the first word's start to the last word's end. Trailing
+ * punctuation and a possessive 's on the matched text stay on the replacement.
+ */
+export function applyCorrections(words: Word[], corrections: Correction[] | undefined): { words: FixedWord[]; fixes: CaptionFix[] } {
+  let cur: FixedWord[] = words.map((w) => ({ ...w }));
+  const counts = new Map<Correction, number>();
+  const usable = (corrections ?? [])
+    .map((c) => ({ c, tokens: c.from.trim().split(/\s+/).map(normalise).filter(Boolean) }))
+    .filter((x) => typeof x.c.to === "string" && x.c.to.trim() && x.tokens.length)
+    // Longer phrases first, so "open ai" wins over "open".
+    .sort((a, b) => b.tokens.length - a.tokens.length);
+
+  for (const { c, tokens } of usable) {
+    const to = c.to.trim();
+    const out: FixedWord[] = [];
+    for (let i = 0; i < cur.length; ) {
+      const slice = cur.slice(i, i + tokens.length);
+      let keepPoss = "";
+      const hit =
+        slice.length === tokens.length &&
+        slice.every((w, k) => {
+          if (w.locked) return false;
+          const p = parts(w.text);
+          if (normalise(p.core) === tokens[k]) return true;
+          if (k === tokens.length - 1 && p.poss && normalise(p.base) === tokens[k]) {
+            keepPoss = p.poss;
+            return true;
+          }
+          return false;
+        });
+      if (!hit) {
+        out.push(cur[i]);
+        i++;
+        continue;
+      }
+      const first = parts(slice[0].text);
+      const last = parts(slice[slice.length - 1].text);
+      out.push({
+        start: slice[0].start,
+        end: slice[slice.length - 1].end,
+        text: `${first.lead}${to}${keepPoss}${last.trail}`,
+        locked: true,
+      });
+      counts.set(c, (counts.get(c) ?? 0) + 1);
+      i += tokens.length;
+    }
+    cur = out;
+  }
+  const fixes: CaptionFix[] = [];
+  for (const [c, count] of counts) fixes.push({ from: c.from, to: c.to, count, auto: false });
+  return { words: cur, fixes };
+}
+
+// ---------- c. automatic name fixes ----------
+
+let common: Set<string> | undefined | null;
+
+/** Common English words (SCOWL sizes 10-35). Undefined if the list can't be read. */
+export function commonWords(): Set<string> | undefined {
+  if (common === undefined) {
+    try {
+      const file = readFileSync(new URL("../assets/words/common-en.txt", import.meta.url), "utf8");
+      common = new Set(file.split(/\r?\n/).filter(Boolean));
+    } catch {
+      common = null;
+    }
+  }
+  return common ?? undefined;
+}
+
+const MAX_TERMS = 60;
+
+/**
+ * Distinctive names from a video's metadata: capitalised or digit-bearing
+ * words (at least 4 letters/digits) that aren't common English words.
+ * Possessives are reduced to their base ("NVIDIA's" -> "NVIDIA").
+ */
+export function buildVocabulary(
+  info: Partial<Pick<RawInfo, "title" | "channel" | "uploader" | "chapters" | "tags" | "description">>,
+): string[] {
+  const common = commonWords();
+  if (!common) return [];
+  const sources: string[] = [
+    info.title ?? "",
+    info.channel ?? "",
+    info.uploader ?? "",
+    ...(info.chapters ?? []).map((c) => c.title ?? ""),
+    ...(info.tags ?? []),
+    (info.description ?? "").replace(/(?:https?:\/\/|www\.)\S+/gi, " ").slice(0, 600),
+  ];
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const src of sources)
+    for (const raw of src.split(/[\s,;:!?()[\]{}"“”|/\\]+/)) {
+      const { base } = parts(raw);
+      const n = normalise(base);
+      if (!base || n.length < 4 || seen.has(n)) continue;
+      if (!/[A-Z0-9]/.test(base) || !/\p{L}/u.test(base)) continue;
+      if (common.has(n)) continue;
+      seen.add(n);
+      terms.push(base);
+      if (terms.length >= MAX_TERMS) return terms;
+    }
+  return terms;
+}
+
+/** Initial prompt for whisper.cpp: the vocabulary joined by ", ", capped near 200 characters. */
+export function vocabularyPrompt(terms: string[], maxChars = 200): string | undefined {
+  let out = "";
+  for (const t of terms) {
+    const next = out ? `${out}, ${t}` : t;
+    if (next.length > maxChars) break;
+    out = next;
+  }
+  return out || undefined;
+}
+
+interface Term {
+  display: string;
+  n: string;
+  sk: string;
+  skS: string;
+}
+
+const SIMILAR = 0.55;
+const SIMILAR_CAPITALISED = 0.8;
+const SIMILAR_JOINED = 0.8;
+
+/** Best term for a normalised word, or undefined on no match or a tie. */
+function bestTerm(n: string, terms: Term[], min: number, minSkeleton = 3): { term: Term; plural: boolean } | undefined {
+  const sk = skeleton(n);
+  if (sk.length < minSkeleton) return undefined;
+  const hits: { term: Term; plural: boolean; sim: number }[] = [];
+  for (const t of terms) {
+    const plain = sk === t.sk ? similarity(n, t.n) : 0;
+    const plural = sk === t.skS ? similarity(n, `${t.n}s`) : 0;
+    const sim = Math.max(plain, plural);
+    if (sim >= min) hits.push({ term: t, plural: plural > plain, sim });
+  }
+  hits.sort((a, b) => b.sim - a.sim);
+  if (!hits.length || (hits[1] && hits[1].sim === hits[0].sim)) return undefined;
+  return hits[0];
+}
+
+/**
+ * Fixes caption words that are clearly a mishearing of a vocabulary term.
+ * Conservative on purpose: common words and words that are already
+ * vocabulary terms are never touched; a tie between two terms is skipped.
+ */
+export function autoFixNames(words: Word[], vocabulary: string[]): { words: FixedWord[]; fixes: CaptionFix[] } {
+  const common = commonWords();
+  const terms: Term[] = vocabulary
+    .map((display) => ({ display, n: normalise(display) }))
+    .filter((t) => t.n.length >= 4)
+    .map((t) => ({ ...t, sk: skeleton(t.n), skS: skeleton(`${t.n}s`) }));
+  if (!common || !terms.length) return { words: words.map((w) => ({ ...w })), fixes: [] };
+  const known = new Set(terms.map((t) => t.n));
+  const counts = new Map<string, CaptionFix>();
+  const note = (from: string, to: string) => {
+    const key = `${from.toLowerCase()}\u0000${to}`;
+    const f = counts.get(key);
+    if (f) f.count++;
+    else counts.set(key, { from, to, count: 1, auto: true });
+  };
+
+  const out: FixedWord[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w: FixedWord = words[i];
+    const next: FixedWord | undefined = words[i + 1];
+    const p = parts(w.text);
+    const n = normalise(p.base);
+    if (w.locked || !n) {
+      out.push(w);
+      continue;
+    }
+
+    // Two adjacent words that join into a term: "open ai" -> "OpenAI".
+    if (next && !next.locked) {
+      const q = parts(next.text);
+      const nb = normalise(q.base);
+      const joined = n + nb;
+      if (
+        nb &&
+        !p.poss && // a possessive can only end the pair
+        joined.length >= 4 &&
+        !known.has(n) &&
+        !known.has(nb) &&
+        !common.has(joined)
+      ) {
+        const hit = bestTerm(joined, terms, SIMILAR_JOINED, 2);
+        if (hit) {
+          const poss = hit.plural ? "'s" : q.poss;
+          const to = `${hit.term.display}${poss}`;
+          out.push({ start: w.start, end: next.end, text: `${p.lead}${to}${q.trail}`, locked: true });
+          note(`${p.core} ${q.core}`, to);
+          i++;
+          continue;
+        }
+      }
+    }
+
+    // A single mis-heard word. Needs 5+ characters; common words and names we already know are left alone.
+    if (n.length >= 5 && !known.has(n) && !common.has(n)) {
+      const midSentenceCapital = i > 0 && /^\p{Lu}/u.test(p.core) && !/[.!?]["'”’)]*$/.test(words[i - 1].text);
+      const hit = bestTerm(n, terms, midSentenceCapital ? SIMILAR_CAPITALISED : SIMILAR);
+      if (hit) {
+        const to = `${hit.term.display}${hit.plural ? "'s" : p.poss}`;
+        out.push({ ...w, text: `${p.lead}${to}${p.trail}`, locked: true });
+        note(p.core, to);
+        continue;
+      }
+    }
+    out.push(w);
+  }
+  return { words: out, fixes: [...counts.values()] };
+}
+
+// ---------- all three steps ----------
+
+export interface CleanOptions {
+  corrections?: Correction[];
+  /** Default true. */
+  autoFix?: boolean;
+  /** Names from the video's metadata (see buildVocabulary). */
+  vocabulary?: string[];
+}
+
+/** Steps a, b, c in order. Returns new words (the input isn't modified) and what was changed. */
+export function cleanCaptionWords(words: Word[], opts: CleanOptions = {}): { words: Word[]; fixes: CaptionFix[] } {
+  const stripped = dropNonSpeech(words);
+  const explicit = applyCorrections(stripped, opts.corrections);
+  const auto = opts.autoFix === false ? { words: explicit.words, fixes: [] as CaptionFix[] } : autoFixNames(explicit.words, opts.vocabulary ?? []);
+  return {
+    words: auto.words.map(({ start, end, text }) => ({ start, end, text })),
+    fixes: [...explicit.fixes, ...auto.fixes],
+  };
+}

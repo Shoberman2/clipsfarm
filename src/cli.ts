@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClips, formatTime, hasCommand, getTranscript, getVideoInfo, searchTranscript, type ClipJob } from "./core.js";
+import { parseFixes } from "./captions.js";
 import { startMcpServer } from "./mcp.js";
 
 const HELP = `clipsfarm — parallel YouTube clipping for humans and AI agents
@@ -10,7 +11,7 @@ const HELP = `clipsfarm — parallel YouTube clipping for humans and AI agents
 Usage:
   clipsfarm clip <url> <start> <end> [--label name] [--out dir]
       [--viral] [--title "hook text"] [--no-captions] [--accent "#FFE600"] [--background "#000000"|blur]
-      [--vertical] [--precise]
+      [--fix "from=to"]... [--no-autofix] [--no-preview] [--vertical] [--precise]
   clipsfarm batch <jobs.json> [--out dir]       Run many clips concurrently
   clipsfarm info <url>                          Title, duration, chapters
   clipsfarm transcript <url> [--lang en]        Timestamped transcript
@@ -27,6 +28,9 @@ Watches (find new videos on a schedule and auto-clip them):
   clipsfarm watch daemon                          Or keep a foreground loop running
 
 jobs.json: [{ "url": "...", "start": "1:23", "end": "1:58", "label": "hook", "vertical": true }, ...]
+  (viral jobs also take "corrections": [{"from": "invidious", "to": "NVIDIA's"}], "autoFix": false, "preview": false)
+--fix "open ai=OpenAI" fixes a caption word (repeat the flag, or separate pairs with ";"). Captions are also auto-corrected
+from the video's title and description unless --no-autofix. Each clip gets a <name>.jpg preview strip unless --no-preview.
 
 Live streams: times are relative to now, e.g. \`clipsfarm clip <live-url> -60 now\` = the last minute.
 Negative times on regular videos count back from the end.
@@ -34,7 +38,7 @@ Negative times on regular videos count back from the end.
 Env: CLIPSFARM_CONCURRENCY (default min(6, cpus)), CLIPSFARM_MAX_CLIP_SEC (default 600)
 Legacy CLIPSWARM_* environment names and the clipswarm command remain supported.`;
 
-const BOOLEAN_FLAGS = new Set(["--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force"]);
+const BOOLEAN_FLAGS = new Set(["--vertical", "--precise", "--viral", "--no-captions", "--plain", "--no-auto", "--live", "--force", "--no-autofix", "--no-preview"]);
 
 function parseArgs(argv: string[]) {
   const pos: string[] = [];
@@ -43,7 +47,11 @@ function parseArgs(argv: string[]) {
     const a = argv[i];
     if (a.startsWith("--")) {
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--") && !BOOLEAN_FLAGS.has(a)) flags[a.slice(2)] = argv[++i];
+      if (next !== undefined && !next.startsWith("--") && !BOOLEAN_FLAGS.has(a)) {
+        // --fix may be repeated: keep every value, joined with ";".
+        const prev = flags[a.slice(2)];
+        flags[a.slice(2)] = a === "--fix" && typeof prev === "string" ? `${prev};${argv[++i]}` : argv[++i];
+      }
       else flags[a.slice(2)] = true;
     } else pos.push(a);
   }
@@ -74,6 +82,9 @@ async function main() {
         captions: flags["no-captions"] ? false : undefined,
         background: str("background"),
         accent: str("accent"),
+        corrections: parseFixes(str("fix")),
+        autoFix: flags["no-autofix"] ? false : undefined,
+        preview: flags["no-preview"] ? false : undefined,
       };
       return report(await createClips([job], outDir), outDir);
     }
@@ -216,7 +227,12 @@ async function report(results: Awaited<ReturnType<typeof createClips>>, outDir: 
   for (const r of results)
     console.log(
       r.ok
-        ? `✓ ${r.path}  (${(r.elapsedMs / 1000).toFixed(1)}s)${r.warnings ? `\n  ⚠ ${r.warnings.join("\n  ⚠ ")}` : ""}`
+        ? `✓ ${r.path}  (${(r.elapsedMs / 1000).toFixed(1)}s)` +
+          (r.previewPath ? `\n  preview: ${r.previewPath}` : "") +
+          (r.captionFixes?.length
+            ? `\n  caption fixes: ${r.captionFixes.map((f) => `"${f.from}" → "${f.to}"${f.count > 1 ? ` ×${f.count}` : ""} (${f.auto ? "auto" : "yours"})`).join(", ")}`
+            : "") +
+          (r.warnings ? `\n  ⚠ ${r.warnings.join("\n  ⚠ ")}` : "")
         : `✗ ${r.job.url} ${r.job.start}-${r.job.end}: ${r.error}`,
     );
   await writeFile(path.join(outDir, "manifest.json"), JSON.stringify(results, null, 2)).catch(() => {});

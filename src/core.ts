@@ -4,6 +4,8 @@ import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { renderViral, transcribeLocal, WHISPER_MODEL } from "./viral.js";
+import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix } from "./captions.js";
+import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
 
 export interface ClipJob {
@@ -40,6 +42,15 @@ export interface ClipJob {
    * clipsfarm builds from the video's metadata.
    */
   description?: string;
+  /**
+   * Viral only: spelling fixes for the burned-in captions, e.g. {from: "open ai", to: "OpenAI"}.
+   * Case-insensitive whole words; `from` may span several words. They win over `autoFix`.
+   */
+  corrections?: { from: string; to: string }[];
+  /** Viral only: automatically fix names the captions misheard, using the video's title, channel and description. Default true. */
+  autoFix?: boolean;
+  /** Write a small `<name>.jpg` strip of 4 frames next to the clip for a quick visual check. Default true. */
+  preview?: boolean;
 }
 
 export interface ClipResult {
@@ -61,6 +72,10 @@ export interface ClipResult {
   videoChannel?: string;
   /** The `.txt` file holding the post description and source credit, when the job had a description. */
   descriptionPath?: string;
+  /** A JPEG strip of 4 frames from the clip, for a quick look at the header and captions. */
+  previewPath?: string;
+  /** Viral: caption words that were rewritten (automatic name fixes and explicit corrections). Re-render with `autoFix: false` or your own `corrections` to veto one. */
+  captionFixes?: { from: string; to: string; count: number; auto: boolean }[];
   /** Non-fatal issues, e.g. captions skipped. */
   warnings?: string[];
 }
@@ -243,6 +258,8 @@ export interface RawInfo {
   chapters?: { title: string; start_time: number; end_time: number }[] | null;
   subtitles?: Record<string, { ext: string; url: string }[]>;
   automatic_captions?: Record<string, { ext: string; url: string }[]>;
+  description?: string | null;
+  tags?: string[] | null;
 }
 
 interface RawFormat {
@@ -272,6 +289,11 @@ export async function getRawInfo(url: string): Promise<RawInfo> {
   p.catch(() => infoCache.delete(url));
   infoCache.set(url, { at: Date.now(), p });
   return p;
+}
+
+/** Metadata already fetched for this URL, whatever its age. Never touches the network. */
+function cachedRawInfo(url: string): Promise<RawInfo | undefined> {
+  return (infoCache.get(url)?.p ?? Promise.resolve(undefined)).catch(() => undefined);
 }
 
 export async function getVideoInfo(url: string): Promise<VideoInfo> {
@@ -431,14 +453,22 @@ function checkLength(start: number, end: number, job: ClipJob) {
  * pull the whole video. Live streams are cut from YouTube's DVR window.
  */
 export async function createClip(job: ClipJob, outDir: string): Promise<ClipResult> {
-  const r = await cutClip(job, outDir);
-  if (!r.ok || !job.description?.trim()) return r;
-  const txt = r.path!.replace(/\.mp4$/, "") + ".txt";
+  let r = await cutClip(job, outDir);
+  if (!r.ok) return r;
+  if (job.description?.trim()) {
+    const txt = r.path!.replace(/\.mp4$/, "") + ".txt";
+    try {
+      await writeFile(txt, descriptionText(job.description, r));
+      r = { ...r, descriptionPath: txt };
+    } catch (e) {
+      r = { ...r, warnings: [...(r.warnings ?? []), `Couldn't save the description: ${(e as Error).message}`] };
+    }
+  }
+  if (job.preview === false) return r;
   try {
-    await writeFile(txt, descriptionText(job.description, r));
-    return { ...r, descriptionPath: txt };
+    return { ...r, previewPath: await makePreview(r.path!, r.durationSec) };
   } catch (e) {
-    return { ...r, warnings: [...(r.warnings ?? []), `Couldn't save the description: ${(e as Error).message}`] };
+    return { ...r, warnings: [...(r.warnings ?? []), `Couldn't make the preview image: ${(e as Error).message}`] };
   }
 }
 
@@ -722,16 +752,33 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
     const warnings: string[] = [];
     const lead = base.leadIn ?? 0;
     let words: Word[] | undefined;
+    const captionFixes: CaptionFix[] = [];
     if (job.captions !== false) {
+      // Names from the video's metadata (already fetched for the cut) fix misheard words and prime whisper.
+      const meta = await cachedRawInfo(job.url);
+      const vocabulary =
+        job.autoFix === false
+          ? []
+          : buildVocabulary(meta ?? { title: base.videoTitle, channel: base.videoChannel });
+      // Burned-in captions only: sound tags out, explicit corrections, then automatic name fixes.
+      const clean = (w: Word[] | undefined) => {
+        if (!w) return w;
+        const r = cleanCaptionWords(w, { corrections: job.corrections, autoFix: job.autoFix, vocabulary });
+        captionFixes.push(...r.fixes);
+        return r.words;
+      };
       if (base.sourceStart !== undefined)
-        words = await getWords(job.url, base.sourceStart, base.sourceStart + base.durationSec!).catch(() => undefined);
-      if (!words?.length) words = await limiter.run(() => transcribeLocal(base.path!)).then(
-        // Re-base whisper's timings past any keyframe lead-in that renderViral trims off.
-        (w) => w?.map((x) => ({ ...x, start: x.start - lead, end: x.end - lead })).filter((x) => x.end > 0),
-      ).catch((e) => {
-        warnings.push(`Local transcription failed: ${(e as Error).message}`);
-        return undefined;
-      });
+        words = clean(await getWords(job.url, base.sourceStart, base.sourceStart + base.durationSec!).catch(() => undefined));
+      if (!words?.length) {
+        captionFixes.length = 0;
+        words = await limiter.run(() => transcribeLocal(base.path!, vocabularyPrompt(vocabulary))).then(
+          // Re-base whisper's timings past any keyframe lead-in that renderViral trims off.
+          (w) => clean(w?.map((x) => ({ ...x, start: x.start - lead, end: x.end - lead })).filter((x) => x.end > 0)),
+        ).catch((e) => {
+          warnings.push(`Local transcription failed: ${(e as Error).message}`);
+          return undefined;
+        });
+      }
       const transcribed = words !== undefined;
       if (!words?.length && transcribed && !warnings.length) warnings.push("No speech detected in this clip; rendered without captions.");
       else if (!words?.length && !warnings.length)
@@ -768,6 +815,7 @@ async function createViralClip(job: ClipJob, outDir: string): Promise<ClipResult
       bytes: size,
       elapsedMs: Date.now() - t0,
       ...(warnings.length ? { warnings } : {}),
+      ...(captionFixes.length ? { captionFixes } : {}),
     };
   } catch (e) {
     return { ok: false, job, error: (e as Error).message, elapsedMs: Date.now() - t0 };
