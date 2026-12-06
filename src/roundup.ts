@@ -168,8 +168,11 @@ export async function joinParts(
   const run = deps.run ?? exec;
   const probe = deps.probe ?? mediaInfo;
   const expected = durations.reduce((a, b) => a + b, 0);
-  const part = `${dest}.part.mp4`;
-  const list = `${dest}.list.txt`;
+  // Private scratch next to `dest` (same volume, so the final rename is atomic): two joins
+  // with the same destination never share a list or a partial file.
+  const scratch = await mkdtemp(`${dest}.join-`);
+  const part = path.join(scratch, "part.mp4");
+  const list = path.join(scratch, "list.txt");
   let problem: string | undefined;
   try {
     await writeFile(list, ["ffconcat version 1.0", ...files.map(concatLine)].join("\n"));
@@ -199,7 +202,7 @@ export async function joinParts(
     await rename(part, dest);
     return [`The parts were joined with a re-encode because ${problem}. The result is fine but took longer.`];
   } finally {
-    await Promise.all([rm(part, { force: true }), rm(list, { force: true })]);
+    await rm(scratch, { recursive: true, force: true });
   }
 }
 
