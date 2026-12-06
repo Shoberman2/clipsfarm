@@ -228,10 +228,21 @@ export async function exec(cmd: string, args: string[], timeoutMs?: number, kill
       clearTimeout(killTimer);
       reject(new Error(`Failed to run ${cmd}: ${e.message}. Is it installed and on PATH?`));
     });
+    const timedOutError = () => Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs! / 1000)}s`), { timedOut: true });
+    // After the time limit, settle once the child itself has exited. `close` also waits for every process that
+    // inherited its pipes (yt-dlp starts ffmpeg), so one of those could keep the call, and its queue slot, open.
+    p.on("exit", () => {
+      if (!timedOut) return;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      p.stdout.destroy();
+      p.stderr.destroy();
+      reject(timedOutError());
+    });
     p.on("close", (code) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
-      if (timedOut) return reject(Object.assign(new Error(`${cmd} timed out after ${Math.round(timeoutMs! / 1000)}s`), { timedOut: true }));
+      if (timedOut) return reject(timedOutError());
       if (code === 0) return resolve(out);
       // The full stderr rides along so ytdlp() can tell YouTube breakage from other failures.
       reject(Object.assign(new Error(`${cmd} exited ${code}: ${err.trim().split("\n").slice(-3).join(" | ")}`), { stderr: err }));
@@ -690,10 +701,20 @@ export function parsePlaylist(text: string): HlsSegment[] {
   return segs;
 }
 
+/** Longest a live playlist request may take, body included. */
+const PLAYLIST_TIMEOUT_MS = 30_000;
+
 export async function fetchPlaylist(url: string): Promise<HlsSegment[]> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
-  const segs = parsePlaylist(await res.text());
+  let text: string;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(PLAYLIST_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`Live playlist request failed: HTTP ${res.status}`);
+    text = await res.text();
+  } catch (e) {
+    if ((e as Error)?.name === "TimeoutError") throw new Error(`Live playlist request timed out after ${PLAYLIST_TIMEOUT_MS / 1000} s`);
+    throw e;
+  }
+  const segs = parsePlaylist(text);
   if (!segs.length) throw new Error("Live playlist is empty.");
   return segs;
 }

@@ -287,6 +287,31 @@ test("exec: a child that ignores SIGTERM is killed after the grace period and th
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });
 
+test("exec: after the time limit a grandchild holding the pipes does not keep the call open", { skip: process.platform === "win32" }, async () => {
+  // Skipped on Windows: killing and signalling child processes works differently there, so the timing would not mean the same thing.
+  const pidFile = join(mkdtempSync(join(tmpdir(), "clipsfarm-exec-")), "grandchild.pid");
+  // The child starts a grandchild that inherits its stdout and stderr and lives for 3 s, records its pid, and then idles.
+  const child = [
+    "const { spawn } = require('node:child_process');",
+    "const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit' });",
+    `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));`,
+    "setInterval(() => {}, 1000);",
+  ].join(" ");
+  const t0 = Date.now();
+  try {
+    await assert.rejects(exec(process.execPath, ["-e", child], 400, 100), (e: Error & { timedOut?: boolean }) => e.timedOut === true);
+    assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms, the grandchild lives for 3000 ms`);
+    assert.ok(Number(readFileSync(pidFile, "utf8")) > 0, "the grandchild had started before the limit");
+  } finally {
+    // Kill the grandchild whatever happened.
+    try {
+      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+    } catch {
+      /* not started, or already gone */
+    }
+  }
+});
+
 test("exec: a child that finishes in time is not touched by the time limit", async () => {
   assert.equal(await exec(process.execPath, ["-e", "process.stdout.write('ok')"], 5000, 10), "ok");
 });

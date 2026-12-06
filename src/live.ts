@@ -76,6 +76,10 @@ const MAX_FAILURES = 8;
 const DRAIN_MAX_MS = 90_000;
 /** Longest wait for cuts already running when the follow ends. Past it the follow stops and says so. */
 const CUT_WAIT_MAX_MS = 5 * 60_000;
+/** Longest a playlist read, a metadata lookup or a whisper pass may take inside the follow loop. Past it the read counts as a failure and is retried. */
+const FETCH_LIMIT_MS = 30_000;
+const PEEK_LIMIT_MS = 90_000;
+const TRANSCRIBE_LIMIT_MS = 180_000;
 const AI_WINDOW_MS = 3 * 60_000;
 /** AI moments ending this close to the newest heard word are still unfolding. */
 const AI_EDGE_MS = 10_000;
@@ -675,6 +679,13 @@ const starting = new Set<string>();
 export const listFollows = (): FollowStatus[] => [...follows.values()].map((f) => f.status());
 export const getFollow = (id: string): FollowHandle | undefined => follows.get(id);
 
+/** Thrown by a time-limited read that gave way because a stop was requested. It is not a failure. */
+class Interrupted extends Error {
+  constructor() {
+    super("interrupted by a stop request");
+  }
+}
+
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const clock12 = (ms: number) => new Date(ms).toLocaleTimeString("en-GB");
 
@@ -771,6 +782,10 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
   let nextAiAt = startedAtMs + aiEverySec * 1000;
   let aiBusy = false;
   let aiRun: Promise<void> | undefined;
+  /** Aborted by stop(): a time-limited read made while listening gives way at once. */
+  const stopAbort = new AbortController();
+  /** Set once `waitForCuts` has given up on stuck cuts: one follow gets one wait, and says so once. */
+  let gaveUpOnCuts = false;
   /** Aborted as soon as the follow leaves the listening phase, so a running AI look ends at once. */
   const aiAbort = new AbortController();
   let aiFailures = 0;
@@ -808,21 +823,60 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     aiAbort.abort();
   };
 
+  // Runs a network or whisper call with a time limit (measured with deps.sleep). While listening it also gives way
+  // to a stop request. The timer starts after one turn of the event loop, so a call that returns at once never starts it.
+  const bounded = <T>(work: () => Promise<T>, limitMs: number, what: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const ac = new AbortController();
+      let over = false;
+      let timer: NodeJS.Immediate | undefined;
+      const end = (settle: () => void) => {
+        if (over) return;
+        over = true;
+        ac.abort();
+        if (timer) clearImmediate(timer);
+        stopAbort.signal.removeEventListener("abort", onStop);
+        settle();
+      };
+      const onStop = () => end(() => reject(new Interrupted()));
+      if (phase === "listening") {
+        if (stopAbort.signal.aborted) return reject(new Interrupted());
+        stopAbort.signal.addEventListener("abort", onStop);
+      }
+      timer = setImmediate(() => {
+        timer = undefined;
+        void deps.sleep(limitMs, ac.signal).then(() => end(() => reject(new Error(`${what} timed out after ${Math.round(limitMs / 1000)} s`))), () => {});
+      });
+      let p: Promise<T>;
+      try {
+        p = work();
+      } catch (e) {
+        p = Promise.reject(e);
+      }
+      p.then((v) => end(() => resolve(v)), (e) => end(() => reject(e)));
+    });
+
   // Waits for cuts already running, at most CUT_WAIT_MAX_MS: a cut that hangs must not hang the follow.
+  // The wait is one budget per follow: once it has given up, later calls return at once.
   const waitForCuts = async (): Promise<void> => {
+    if (gaveUpOnCuts) return;
     const t0 = deps.now();
     while (inflight.size && deps.now() - t0 < CUT_WAIT_MAX_MS) {
       const ac = new AbortController();
       await Promise.race([Promise.all([...inflight]), deps.sleep(1000, ac.signal)]);
       ac.abort();
     }
-    if (inflight.size) warn(`${inflight.size} clip${inflight.size === 1 ? " was" : "s were"} still being cut when the follow stopped; they may still finish.`);
+    if (inflight.size) {
+      gaveUpOnCuts = true;
+      warn(`${inflight.size} clip${inflight.size === 1 ? " was" : "s were"} still being cut when the follow stopped; they may still finish.`);
+    }
   };
 
   // Start/end as the clip tools take them: ISO wall-clock times, or offsets from the live edge when the stream has no wall clock.
   const jobTimes = (c: PlannedClip): { start: string | number; end: string | number } => {
     if (clock.wallClock) return { start: new Date(c.startMs).toISOString(), end: new Date(c.endMs).toISOString() };
-    const edgeNow = edgeMs + (deps.now() - edgeAt);
+    // Once the stream is over the edge stopped moving, whatever time has passed since the last read.
+    const edgeNow = streamOver ? edgeMs : edgeMs + (deps.now() - edgeAt);
     const rel = (ms: number) => (ms - edgeNow) / 1000;
     return { start: Math.min(-1, Number(rel(c.startMs).toFixed(1))), end: rel(c.endMs) >= -1 ? "now" : Number(rel(c.endMs).toFixed(1)) };
   };
@@ -932,12 +986,12 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
   async function readPlaylist(): Promise<HlsSegment[] | "ended"> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return clock.stamp(await deps.fetchPlaylist(fmt.url));
+        return clock.stamp(await bounded(() => deps.fetchPlaylist(fmt.url), FETCH_LIMIT_MS, "The playlist request"));
       } catch (e) {
         if (attempt === 0 && /HTTP (403|404|410)\b/.test(errMsg(e))) {
           // The stream's URLs expire: ask again. A stream that is over must not replace the cached
           // metadata (the cutter refuses wall-clock times once it says "not live"), so only live metadata is adopted.
-          const fresh = await deps.peekInfo(opts.url);
+          const fresh = await bounded(() => deps.peekInfo(opts.url), PEEK_LIMIT_MS, "The metadata lookup");
           if (!isLive(fresh)) return "ended";
           deps.adoptInfo(opts.url, fresh);
           info = fresh;
@@ -967,7 +1021,7 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     if (skipped) warn(`Fell behind: skipped about ${Math.round(skipped)}s of audio that was not transcribed.`);
     const context = lastSeq === undefined ? [] : playlist.filter((s) => s.seq >= fresh[0].seq - CONTEXT_SEGMENTS && s.seq < fresh[0].seq);
     const window = [...context, ...fresh];
-    const rel = await deps.transcribe(window);
+    const rel = await bounded(() => deps.transcribe(window), TRANSCRIBE_LIMIT_MS, "Transcription");
     const base = window[0].pdt!;
     const windowEnd = segEnd(window[window.length - 1]);
     lastSeq = fresh[fresh.length - 1].seq;
@@ -1041,7 +1095,10 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
           const still = stall.seen(last.seq, edgeAt);
           if (still >= STALL_CHECK_MS) {
             // Look at the stream's metadata without replacing the cached copy, which the cutter reads.
-            const fresh = await deps.peekInfo(opts.url).catch(() => undefined);
+            const fresh = await bounded(() => deps.peekInfo(opts.url), PEEK_LIMIT_MS, "The metadata lookup").catch((e) => {
+              if (e instanceof Interrupted) throw e;
+              return undefined;
+            });
             if ((fresh && !isLive(fresh)) || still >= STALL_END_MS) {
               // The stream is over. Cut what is waiting now, while the cached metadata still says live.
               ended = true;
@@ -1091,6 +1148,8 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
         dispatch(false);
         failures = 0;
       } catch (e) {
+        // A stop request cut a read short: not a failure. Go to the top, which starts the draining.
+        if (e instanceof Interrupted) continue;
         const msg = errMsg(e);
         if (msg === WHISPER_MISSING) {
           finish(`error: ${msg}`);
@@ -1136,6 +1195,7 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     id,
     stop: () => {
       stopRequested = true;
+      stopAbort.abort();
       wake?.();
       return done;
     },
