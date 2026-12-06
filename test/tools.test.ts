@@ -15,6 +15,7 @@ import {
   isYtdlpBreakage,
   parseChecksums,
   parseFfmpegInfo,
+  replaceFile,
   updateCheckDue,
   ytdlpAsset,
   type FetchFn,
@@ -560,4 +561,58 @@ test("self-heal: an explicit CLIPSFARM_YTDLP is never replaced or updated", asyn
   assert.equal(calls, 1);
   assert.deepEqual(w.fetched, []);
   w.cleanup();
+});
+
+// ---------- replacing a running executable (Windows) ----------
+
+test("replaceFile on Windows: when the new file cannot be moved in, the old one goes back and the error is raised", async () => {
+  const files = new Map([["bin/yt-dlp.exe", "old"], ["bin/part", "new"]]);
+  const move = (a: string, b: string) => {
+    if (!files.has(a)) throw new Error(`ENOENT ${a}`);
+    files.set(b, files.get(a)!);
+    files.delete(a);
+  };
+  let moves = 0;
+  const io = {
+    platform: "win32" as const,
+    exists: (f: string) => files.has(f),
+    rm: async (f: string) => void files.delete(f),
+    rename: async (a: string, b: string) => {
+      moves++;
+      if (moves === 1) throw new Error("EPERM: the exe is running"); // the plain rename over it
+      if (a === "bin/part") throw new Error("EBUSY: cannot move the new file in");
+      move(a, b);
+    },
+  };
+  await assert.rejects(replaceFile("bin/part", "bin/yt-dlp.exe", io), /EBUSY/);
+  assert.equal(files.get("bin/yt-dlp.exe"), "old", "the working binary is back at the canonical path");
+  assert.deepEqual([...files.keys()].sort(), ["bin/part", "bin/yt-dlp.exe"], "no moved-aside copy left over");
+});
+
+test("replaceFile on Windows: the success path moves the running binary aside under a unique name and removes it", async () => {
+  const files = new Map([["bin/yt-dlp.exe", "old"], ["bin/part", "new"]]);
+  const asides: string[] = [];
+  let first = true;
+  const io = {
+    platform: "win32" as const,
+    exists: (f: string) => files.has(f),
+    rm: async (f: string) => void files.delete(f),
+    rename: async (a: string, b: string) => {
+      if (first) {
+        first = false;
+        throw new Error("EPERM");
+      }
+      if (b.endsWith(".old")) asides.push(b);
+      files.set(b, files.get(a)!);
+      files.delete(a);
+    },
+  };
+  await replaceFile("bin/part", "bin/yt-dlp.exe", io);
+  assert.equal(files.get("bin/yt-dlp.exe"), "new");
+  assert.equal(files.size, 1);
+  assert.match(asides[0], /yt-dlp\.exe\.\d+-[0-9a-f]+\.old$/);
+});
+
+test("replaceFile off Windows rethrows the rename error untouched", async () => {
+  await assert.rejects(replaceFile("a", "b", { platform: "linux", exists: () => true, rename: async () => Promise.reject(new Error("nope")) }), /nope/);
 });
