@@ -1,13 +1,22 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// Isolate state before the module reads CLIPSWARM_HOME.
-process.env.CLIPSWARM_HOME = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-home-"));
-process.env.CLIPSWARM_NO_NOTIFY = "1";
+// Override the current keys before import, even when the caller has a watch folder.
+const home = mkdtempSync(path.join(os.tmpdir(), "clipsfarm-home-"));
+after(() => rmSync(home, { recursive: true, force: true }));
+process.env.CLIPSFARM_HOME = home;
+process.env.CLIPSFARM_NO_NOTIFY = "1";
 const w = await import("../src/watch.js");
+const { HOME, configEnv } = await import("../src/env.js");
+
+test("watch tests use a temporary home and retain support for the legacy setting", () => {
+  assert.equal(HOME, home);
+  assert.equal(configEnv("CLIPSFARM_HOME", { CLIPSWARM_HOME: "legacy" }), "legacy");
+  assert.equal(configEnv("CLIPSFARM_HOME", { CLIPSWARM_HOME: "legacy", CLIPSFARM_HOME: home }), home);
+});
 
 const heat = (duration: number, peaks: Record<number, number>) =>
   Array.from({ length: 100 }, (_, i) => {
