@@ -12,7 +12,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { limiter, withRetry, ytdlp, type ClipResult, type TranscriptSegment } from "./core.js";
 import { HOME } from "./env.js";
-import { withLock, writeFileAtomic } from "./lock.js";
+import { readSaved, withLock, writeFileAtomic } from "./lock.js";
 import { previewPathFor } from "./preview.js";
 import type { InboxItem } from "./watch.js";
 
@@ -247,18 +247,20 @@ export function createTasteStore(opts: { home?: string; fetchViews?: (url: strin
   const now = opts.now ?? Date.now;
   const known = new Map<string, ClipResult>();
 
-  const read = async () => parseTasteFile(await readFile(file, "utf8").catch(() => undefined));
+  const read = async () => parseTasteFile(await readSaved(file));
 
   async function update<T>(fn: (entries: TasteEntry[]) => T | Promise<T>): Promise<T> {
     return withLock(home, "taste", async () => {
-      const text = await readFile(file, "utf8").catch(() => undefined);
+      const text = await readSaved(file);
       let entries = parseTasteFile(text);
       // A file that exists but isn't JSON is kept aside, never silently overwritten.
       if (text?.trim()) {
         try {
           JSON.parse(text);
         } catch {
-          await rename(file, `${file}.corrupt`).catch(() => {});
+          const kept = existsSync(`${file}.corrupt`) ? `${file}.corrupt-${Date.now()}` : `${file}.corrupt`;
+          await rename(file, kept);
+          console.error(`${file} was damaged, so clipsfarm started a new one. Your earlier decisions are kept in ${kept}.`);
         }
       }
       const result = await fn(entries);

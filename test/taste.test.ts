@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -150,6 +150,34 @@ test("loading is tolerant: missing, broken, older and half-valid files", async (
   await store.add([entry(1)]);
   assert.equal(JSON.parse(await readFile(path.join(home, "taste.json"), "utf8")).entries.length, 1);
   assert.equal(await readFile(path.join(home, "taste.json.corrupt"), "utf8"), "garbage", "the unreadable file is kept aside");
+});
+
+test("a second damaged taste.json does not replace the copy kept from the first", async () => {
+  const home = tmp();
+  const file = path.join(home, "taste.json");
+  const store = createTasteStore({ home });
+  for (const text of ["first damaged", "second damaged", "third damaged"]) {
+    writeFileSync(file, text);
+    await store.add([entry(1)]);
+  }
+  const kept = readdirSync(home).filter((f) => f.startsWith("taste.json.corrupt")).map((f) => readFileSync(path.join(home, f), "utf8"));
+  assert.deepEqual(kept.sort(), ["first damaged", "second damaged", "third damaged"]);
+});
+
+test("a taste.json that can't be opened is an error and keeps its decisions", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  const home = tmp();
+  const file = path.join(home, "taste.json");
+  const store = createTasteStore({ home });
+  await store.add([decided(1, "keep")]);
+  const before = readFileSync(file, "utf8");
+  chmodSync(file, 0o000);
+  try {
+    await assert.rejects(store.add([entry(2)]), /EACCES/);
+    await assert.rejects(store.list(), /EACCES/);
+  } finally {
+    chmodSync(file, 0o600);
+  }
+  assert.equal(readFileSync(file, "utf8"), before);
 });
 
 test("summary is empty below 3 decisions and follows the format and limits above that", () => {

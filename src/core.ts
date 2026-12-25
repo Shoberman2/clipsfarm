@@ -7,6 +7,7 @@ import { renderViral, transcribeLocal, WHISPER_MODEL } from "./viral.js";
 import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix } from "./captions.js";
 import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
+import { withOutput, type OutputRequest } from "./output.js";
 import { ffmpegLocation, hasTool, healYtdlp, isToolName, resolveTool } from "./tools.js";
 import { parseFocus, type Focus } from "./stack.js";
 
@@ -14,7 +15,7 @@ export interface ClipJob {
   url: string;
   start: string | number;
   end: string | number;
-  /** Used for the output filename. Defaults to `<videoId>_<start>-<end>`. */
+  /** Used for the output filename. Defaults to `<videoId>_<start>-<end>`. When a different clip already has that name, `_2`, `_3`… is added. */
   label?: string;
   /** 9:16 (1080x1920) for Shorts / Reels / TikTok: the whole frame on black, never cropped. */
   vertical?: boolean;
@@ -250,6 +251,44 @@ export function killTree(p: ChildProcess, signal?: NodeJS.Signals): void {
   } else p.kill(signal);
 }
 
+/** Programs `exec` has started that are still running. */
+const running = new Set<ChildProcess>();
+let ownGroups = false;
+
+/**
+ * From now on a Ctrl+C in the terminal reaches clipsfarm alone. By default the terminal also sends it to every program
+ * clipsfarm started, which would end a render that is meant to finish. Whoever calls this must stop those programs with
+ * `killChildren` when it quits early. Does nothing on Windows, where such a program would open a window of its own.
+ */
+export function shieldChildren(): void {
+  ownGroups = process.platform !== "win32";
+}
+
+/** Stops the programs started since `shieldChildren`, and what they started themselves (yt-dlp runs ffmpeg). */
+export function killChildren(): void {
+  for (const p of running) {
+    try {
+      process.kill(-p.pid!, "SIGTERM");
+    } catch {
+      /* already gone, or started before shieldChildren and so without a group of its own */
+    }
+  }
+}
+
+/** Ends the process once everything printed has been handed over: `process.exit()` alone drops what a pipe has not taken yet. */
+export async function exitWhenPrinted(code?: number): Promise<never> {
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (s) =>
+        new Promise<void>((resolve) => {
+          s.on("error", () => resolve()); // the reader is gone
+          s.write("", () => resolve());
+        }),
+    ),
+  );
+  process.exit(code);
+}
+
 /**
  * Settles as `work` does, except that when `signal` aborts (or already has) while `mayAbandon()` is true it rejects
  * at once with `makeError()` and leaves `work` running (its later outcome is ignored). When `mayAbandon()` is false
@@ -298,7 +337,8 @@ export async function exec(
   const bin = isToolName(cmd) ? await abandonOnAbort(resolveTool(cmd), signal, () => true, cancelled) : cmd;
   if (signal?.aborted) throw cancelled();
   return new Promise((resolve, reject) => {
-    const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], detached: ownGroups });
+    if (ownGroups && p.pid !== undefined) running.add(p);
     let out = "";
     let err = "";
     let exited = false;
@@ -342,6 +382,7 @@ export async function exec(
     });
     p.on("exit", () => {
       exited = true;
+      running.delete(p);
       if (stopping) settleStopped();
     });
     p.on("close", (code) => {
@@ -639,8 +680,9 @@ export function checkLength(start: number, end: number, job: ClipJob) {
  * Cuts one clip. VODs download only the requested section (yt-dlp
  * --download-sections), so a 30-second clip from a 3-hour stream doesn't
  * pull the whole video. Live streams are cut from YouTube's DVR window.
+ * Jobs of one batch pass the same `taken` set, so no two of them share a file.
  */
-export async function createClip(job: ClipJob, outDir: string): Promise<ClipResult> {
+export async function createClip(job: ClipJob, outDir: string, taken?: Set<string>): Promise<ClipResult> {
   // One bad job never sinks a batch: a job that is not even shaped like one is a failed result, not a throw.
   if (typeof job !== "object" || job === null || typeof job.url !== "string") {
     const shaped = typeof job === "object" && job !== null ? job : ({ start: 0, end: 0 } as ClipJob);
@@ -650,7 +692,7 @@ export async function createClip(job: ClipJob, outDir: string): Promise<ClipResu
   try {
     const badField = wrongTypedField(job);
     if (badField) return { ok: false, job, error: badField, elapsedMs: 0 };
-    return await createClipChecked(job, outDir);
+    return await createClipChecked(job, outDir, taken);
   } catch (e) {
     // Safety net: whatever goes wrong inside, a job's outcome is a result, never a rejection.
     return { ok: false, job, error: e instanceof Error ? e.message : String(e), elapsedMs: Date.now() - t0 };
@@ -670,8 +712,8 @@ function wrongTypedField(job: ClipJob): string | undefined {
   return undefined;
 }
 
-async function createClipChecked(job: ClipJob, outDir: string): Promise<ClipResult> {
-  let r = await cutClip(job, outDir);
+async function createClipChecked(job: ClipJob, outDir: string, taken?: Set<string>): Promise<ClipResult> {
+  let r = await cutClip(job, outDir, taken);
   if (!r.ok) return r;
   if (job.description?.trim()) {
     const txt = r.path!.replace(/\.mp4$/, "") + ".txt";
@@ -707,8 +749,8 @@ export function creditLine(r: Pick<ClipResult, "job" | "videoTitle" | "videoId" 
   return `Source: ${title}${r.videoChannel ? ` by ${r.videoChannel}` : ""} ${link}`;
 }
 
-async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
-  if (job.style === "viral") return createViralClip(job, outDir);
+async function cutClip(job: ClipJob, outDir: string, taken?: Set<string>): Promise<ClipResult> {
+  if (job.style === "viral") return createViralClip(job, outDir, { taken });
   const t0 = Date.now();
   try {
     // Catch obviously bad ranges before touching the network.
@@ -721,7 +763,7 @@ async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
     await mkdir(outDir, { recursive: true });
     const info = await getRawInfo(job.url);
     if (info.live_status === "is_upcoming") throw new Error("This stream hasn't started yet.");
-    if (info.is_live) return await createLiveClip(job, info, outDir, t0);
+    if (info.is_live) return await createLiveClip(job, info, outDir, t0, taken);
 
     if (isAbsolute(job.start) || isAbsolute(job.end))
       throw new Error('"now" and ISO timestamps only apply to live streams; use offsets like "1:23".');
@@ -731,10 +773,10 @@ async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
     const end = rel(parseTime(job.end));
     checkLength(start, end, job);
 
-    const finalPath = outputPath(job, info, outDir, `${formatTime(start)}-${formatTime(end)}`);
+    const output = plainOutput(job, info, outDir, `${formatTime(start)}-${formatTime(end)}`, taken);
     const h = job.maxHeight ?? 1080;
 
-    await limiter.run(async () => {
+    const finalPath = await withOutput(output, (finalPath) => limiter.run(async () => {
       const raw = job.vertical ? finalPath.replace(/\.mp4$/, ".src.mp4") : finalPath;
       await withRetry(() => ytdlp([
         "--no-playlist",
@@ -766,7 +808,7 @@ async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
           await Promise.all([rm(raw, { force: true }), rm(rendered, { force: true })]);
         }
       }
-    });
+    }));
 
     const { size } = await stat(finalPath);
     return {
@@ -789,9 +831,13 @@ async function cutClip(job: ClipJob, outDir: string): Promise<ClipResult> {
 // Fit the whole frame into 9:16 and pad with black. Never crop: what matters may be anywhere in the frame.
 const VERTICAL_FILTER = "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
 
-function outputPath(job: ClipJob, info: RawInfo, outDir: string, range: string): string {
-  const name = slug(job.label ?? `${info.id}_${range}`);
-  return path.resolve(outDir, `${name}${job.vertical ? "_vertical" : ""}.mp4`);
+/** What makes two jobs the same clip: the video and the times asked for ("1:23" is 83; "now" and clock times stay as written). */
+export function clipKey(job: Pick<ClipJob, "url" | "start" | "end">, videoId?: string): (string | number)[] {
+  return [videoId ?? job.url, ...[job.start, job.end].map((t) => (isAbsolute(t) ? t : parseTime(t)))];
+}
+
+function plainOutput(job: ClipJob, info: RawInfo, outDir: string, range: string, taken?: Set<string>): OutputRequest {
+  return { dir: outDir, name: slug(job.label ?? `${info.id}_${range}`), ending: `${job.vertical ? "_vertical" : ""}.mp4`, clip: clipKey(job, info.id), job, taken };
 }
 
 // ---------- live streams ----------
@@ -914,7 +960,7 @@ export async function downloadSegments(segs: HlsSegment[], file: string, signal?
   await writeFile(file, Buffer.concat(bufs));
 }
 
-async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: number): Promise<ClipResult> {
+async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: number, taken?: Set<string>): Promise<ClipResult> {
   const { video, audio } = pickLiveFormats(info, job.maxHeight ?? 1080);
   const [vSegs, aSegs] = await Promise.all([fetchPlaylist(video.url), audio ? fetchPlaylist(audio.url) : undefined]);
 
@@ -938,9 +984,9 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
     vSegs[0].pdt !== undefined ? new Date(vSegs[0].pdt + sec * 1000).toISOString() : undefined;
 
   const stamp = (wall(from) ?? `${Date.now()}`).replace(/[:.]/g, "-").slice(0, 19);
-  const finalPath = outputPath(job, info, outDir, `live-${stamp}`);
+  const output = plainOutput(job, info, outDir, `live-${stamp}`, taken);
 
-  await limiter.run(async () => {
+  const finalPath = await withOutput(output, (finalPath) => limiter.run(async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-"));
     try {
       const vFile = path.join(tmp, "v.ts");
@@ -964,7 +1010,7 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
-  });
+  }));
 
   const { size } = await stat(finalPath);
   return {
@@ -988,6 +1034,8 @@ export interface ViralExtras {
   sourceLabel?: string | ((base: ClipResult) => string | undefined);
   normalizeAudio?: boolean;
   cut?: (job: ClipJob, outDir: string) => Promise<ClipResult>;
+  /** See `createClip`. */
+  taken?: Set<string>;
 }
 
 /**
@@ -1046,22 +1094,23 @@ export async function createViralClip(job: ClipJob, outDir: string, extras: Vira
 
     const at = base.sourceStart !== undefined ? formatTime(base.sourceStart) : base.live?.from ?? String(Date.now());
     const name = slug(job.label ?? `${(base.videoTitle ?? "clip").slice(0, 40)}-${at}`);
-    const dest = path.resolve(outDir, `${name}_viral.mp4`);
-    await mkdir(outDir, { recursive: true });
-    const rendered = await limiter.run(() =>
-      renderViral(base.path!, dest, words, {
-        title: job.title ?? base.videoTitle,
-        captions: job.captions,
-        background: job.background,
-        accent: job.accent,
-        trimStart: lead,
-        layout: job.layout,
-        focus,
-        sourceLabel: typeof extras.sourceLabel === "function" ? extras.sourceLabel(base) : extras.sourceLabel,
-        normalizeAudio: extras.normalizeAudio,
-      }),
-    );
-    warnings.push(...rendered.warnings);
+    const output = { dir: outDir, name, ending: "_viral.mp4", clip: clipKey(job, base.videoId), job, taken: extras.taken };
+    const dest = await withOutput(output, async (dest) => {
+      const rendered = await limiter.run(() =>
+        renderViral(base.path!, dest, words, {
+          title: job.title ?? base.videoTitle,
+          captions: job.captions,
+          background: job.background,
+          accent: job.accent,
+          trimStart: lead,
+          layout: job.layout,
+          focus,
+          sourceLabel: typeof extras.sourceLabel === "function" ? extras.sourceLabel(base) : extras.sourceLabel,
+          normalizeAudio: extras.normalizeAudio,
+        }),
+      );
+      warnings.push(...rendered.warnings);
+    });
     const { size } = await stat(dest);
     const live = base.live?.from
       ? { ...base.live, from: new Date(Date.parse(base.live.from) + lead * 1000).toISOString() }
@@ -1087,5 +1136,6 @@ export async function createViralClip(job: ClipJob, outDir: string, extras: Vira
 
 /** Runs all jobs concurrently (bounded by the shared limiter). Never throws; check `ok` per result. */
 export function createClips(jobs: ClipJob[], outDir: string): Promise<ClipResult[]> {
-  return Promise.all(jobs.map((j) => createClip(j, outDir)));
+  const taken = new Set<string>();
+  return Promise.all(jobs.map((j) => createClip(j, outDir, taken)));
 }

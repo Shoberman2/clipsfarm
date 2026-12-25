@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -28,6 +28,16 @@ export interface LockIo {
   windows: boolean;
 }
 
+/** Is a process with this id running on this machine? */
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return codeOf(e) !== "ESRCH"; // EPERM: it exists, we may just not signal it
+  }
+}
+
 const realIo: LockIo = {
   mkdir: (p) => mkdir(p),
   writeFile: (p, text) => writeFile(p, text),
@@ -40,14 +50,7 @@ const realIo: LockIo = {
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   now: () => Date.now(),
   random: () => Math.random(),
-  alive: (pid) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (e) {
-      return codeOf(e) !== "ESRCH"; // EPERM: it exists, we may just not signal it
-    }
-  },
+  alive: processAlive,
   windows: process.platform === "win32",
 };
 
@@ -65,6 +68,19 @@ export async function writeFileAtomic(file: string, text: string): Promise<void>
   } catch (e) {
     await rm(tmp, { force: true }).catch(() => {});
     throw e;
+  }
+}
+
+/**
+ * The text of a saved file, or undefined when there is none yet. Any other failure throws: a file that can't be
+ * opened must never look like an empty one, because the next write would replace it.
+ */
+export async function readSaved(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, "utf8");
+  } catch (e) {
+    if (codeOf(e) === "ENOENT") return undefined;
+    throw new Error(`Could not open ${file} (${codeOf(e) ?? (e as Error).message}). Nothing in it was changed.`);
   }
 }
 

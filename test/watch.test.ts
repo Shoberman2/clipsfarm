@@ -1,6 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -94,4 +95,58 @@ test("wordsToSegments groups whisper words into caption lines", () => {
   const segs = w.wordsToSegments(words);
   assert.deepEqual(segs.map((s) => s.text), ["Netflix is cheap.", "Here is why", "it matters to you"]);
   assert.equal(segs[0].words!.length, 3);
+});
+
+// ---------- a state file that can't be read is never replaced ----------
+
+const stateFile = path.join(home, "state.json");
+const everyUse: [string, () => Promise<unknown>][] = [
+  ["listWatches", () => w.listWatches()],
+  ["getInbox", () => w.getInbox()],
+  ["addWatch", () => w.addWatch({ query: "new one", everyMinutes: 60 })],
+  ["removeWatch", () => w.removeWatch("x")],
+  ["setInboxStatus", () => w.setInboxStatus("v", "done")],
+  ["runDue", () => w.runDue()],
+];
+
+test("a damaged state.json is left as it is and every use of it says so", async () => {
+  const good = JSON.stringify({ watches: [{ id: "a", query: "a", everyMinutes: 60, createdAt: "2026-12-01" }], seen: { a: ["v1"] }, inbox: [] });
+  for (const damaged of [good.slice(0, -9), "", "null", "[]", '{"watches":[]}']) {
+    writeFileSync(stateFile, damaged);
+    for (const [name, use] of everyUse) {
+      await assert.rejects(use, (e: Error) => e.message.includes(stateFile) && /damaged/.test(e.message), `${name} with ${JSON.stringify(damaged)}`);
+      assert.equal(readFileSync(stateFile, "utf8"), damaged, `${name} must not touch the file`);
+    }
+  }
+});
+
+test("a state.json that can't be opened is an error, not a fresh start", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  const good = JSON.stringify({ watches: [], seen: { a: ["v1"] }, inbox: [] });
+  writeFileSync(stateFile, good);
+  chmodSync(stateFile, 0o000);
+  try {
+    for (const [name, use] of everyUse) await assert.rejects(use, (e: Error) => e.message.includes(stateFile) && /EACCES/.test(e.message), name);
+  } finally {
+    chmodSync(stateFile, 0o600);
+  }
+  assert.equal(readFileSync(stateFile, "utf8"), good);
+});
+
+test("no state.json is still a fresh start", async () => {
+  rmSync(stateFile, { force: true });
+  assert.deepEqual(await w.listWatches(), []);
+  assert.deepEqual(await w.runDue(), []);
+  await w.addWatch({ query: "first", everyMinutes: 60 });
+  assert.equal((await w.listWatches()).length, 1);
+});
+
+test("the scheduled run and `watch status` print what is wrong with a damaged state.json and fail", () => {
+  writeFileSync(stateFile, '{"watches": [');
+  for (const sub of ["run", "status", "list"]) {
+    const r = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "watch", sub], { encoding: "utf8", env: { ...process.env, CLIPSFARM_HOME: home } });
+    assert.equal(r.status, 1, `watch ${sub}: ${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.includes(stateFile) && /damaged/.test(r.stderr), `watch ${sub}: ${r.stderr}`);
+  }
+  assert.equal(readFileSync(stateFile, "utf8"), '{"watches": [');
+  assert.ok(!existsSync(path.join(home, "state.lock")));
 });

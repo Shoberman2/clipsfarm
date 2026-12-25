@@ -200,9 +200,10 @@ export async function startMcpServer(defaultOutDir: string) {
       const id = `clips_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
       const batch: Batch = { results: new Array(clips.length), done: 0, previews: previews !== false, sentPreviews: new Set() };
       const token = extra._meta?.progressToken;
+      const taken = new Set<string>();
       batch.all = Promise.all(
         clips.map((job, i) =>
-          createClip(job, dir).then((r) => {
+          createClip(job, dir, taken).then((r) => {
             batch.results[i] = r;
             batch.done++;
             noteRenderedClip(r);

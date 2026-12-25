@@ -18,13 +18,16 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   createClip,
   downloadSegments,
+  exitWhenPrinted,
   fetchPlaylist,
   forgetRawInfo,
   formatTime,
   getRawInfo,
   hasCommand,
+  killChildren,
   limiter,
   primeRawInfo,
+  shieldChildren,
   withRetry,
   ytdlp,
   type ClipJob,
@@ -76,6 +79,8 @@ const MAX_FAILURES = 8;
 const DRAIN_MAX_MS = 90_000;
 /** Longest wait for cuts already running when the follow ends. Past it the follow stops and says so. */
 const CUT_WAIT_MAX_MS = 5 * 60_000;
+/** `clipsfarm live` ends its process, and any cut with it, so it waits this much longer before it takes a cut for stuck. */
+const EXIT_WAIT_MAX_MS = 30 * 60_000;
 /** Longest a playlist read, a metadata lookup or a whisper pass may take inside the follow loop. Past it the read counts as a failure and is retried. */
 const FETCH_LIMIT_MS = 30_000;
 const PEEK_LIMIT_MS = 90_000;
@@ -672,6 +677,8 @@ export interface FollowHandle {
   status(): FollowStatus;
   /** Resolves when the follow has fully stopped. */
   done: Promise<void>;
+  /** Resolves when every cut has finished and is in the inbox, also the ones `done` stopped waiting for. */
+  cuts(): Promise<unknown>;
 }
 
 const follows = new Map<string, FollowHandle>();
@@ -1229,6 +1236,7 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     },
     status,
     done,
+    cuts: () => Promise.all([...inflight]),
   };
   follows.set(id, handle);
   for (const [k, f] of follows) if (follows.size > 20 && f.status().state === "stopped") follows.delete(k);
@@ -1288,17 +1296,27 @@ export async function liveCommand(pos: string[], flags: Record<string, string | 
     },
   });
   let interrupted = false;
+  shieldChildren();
   process.on("SIGINT", () => {
-    if (interrupted) process.exit(130);
+    if (interrupted) {
+      killChildren();
+      process.exit(130);
+    }
     interrupted = true;
     out("Stopping: finishing clips already triggered (Ctrl+C again to quit now).");
     void handle.stop();
   });
+  // Whoever reads our output is gone (`| tee` ends on the same Ctrl+C). Unhandled, the next line printed would crash us with clips unfinished.
+  process.stdout.on("error", () => void handle.stop());
   await handle.done;
+  const { pending } = handle.status();
+  if (pending) out(`Waiting for ${pending} clip${pending === 1 ? "" : "s"} still being cut (Ctrl+C to quit now).`);
+  await Promise.race([handle.cuts(), realDeps.sleep(EXIT_WAIT_MAX_MS)]);
   const s = handle.status();
+  if (s.pending) out(`Gave up on ${s.pending} clip${s.pending === 1 ? "" : "s"} that never finished.`);
   out(`${s.clips.length} clip${s.clips.length === 1 ? "" : "s"} made${s.clips.length ? `:\n${s.clips.map((c) => `  ${c}`).join("\n")}` : "."}`);
-  if (s.reason?.startsWith("error")) process.exitCode = 1;
-  process.exit();
+  killChildren();
+  await exitWhenPrinted(s.reason?.startsWith("error") ? 1 : undefined);
 }
 
 // ---------- MCP ----------
