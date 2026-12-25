@@ -1,6 +1,7 @@
 /**
  * `clipsfarm live` against a fake stream, run as its own process by test/live-exit.test.ts. The clock runs 300 times
- * faster than real time, so the 5 minute wait for cuts takes a second. argv: scenario, output folder.
+ * faster than real time, so the 5 minute wait for cuts takes a second. argv: scenario, output folder. In the "lookup"
+ * scenarios the real lookup runs, with the yt-dlp test/live-exit.test.ts puts on PATH.
  */
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -8,7 +9,8 @@ import { exec, type HlsSegment, type RawInfo } from "../../src/core.js";
 import { liveCommand, realDeps } from "../../src/live.js";
 
 const [scenario, dir] = process.argv.slice(2);
-const SPEED = 300;
+const SPEED = scenario === "lookup" ? 1 : 300;
+if (scenario === "windows") Object.defineProperty(process, "platform", { value: "win32" });
 const T0 = Date.now();
 let now = T0;
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -22,7 +24,7 @@ const info = {
 let said = false;
 
 Object.assign(realDeps, {
-  getInfo: async () => info,
+  getInfo: scenario.startsWith("lookup") ? realDeps.getInfo : async () => info,
   peekInfo: async () => info,
   adoptInfo: () => {},
   fetchPlaylist: async (): Promise<HlsSegment[]> => {
@@ -34,6 +36,9 @@ Object.assign(realDeps, {
     const file = path.join(dir, "clip.mp4");
     writeFileSync(path.join(dir, "cutting"), "");
     if (scenario === "stuck") await new Promise(() => {});
+    if (scenario === "fails") return { ok: false, job, error: "no luck", elapsedMs: 1 };
+    // Programs that end only when they are killed: one that clipsfarm started and one which that one started.
+    if (scenario === "stubborn" || scenario === "windows") await exec("sh", [path.join(dir, "bin", "yt-dlp"), "both"]);
     // A stand-in for ffmpeg: a child process that needs a while and writes the clip at the end.
     if (scenario !== "flush") await exec("sh", ["-c", `sleep 3; echo clip > '${file}'`]);
     return { ok: true, job, path: file, elapsedMs: 1 };

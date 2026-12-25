@@ -38,6 +38,7 @@ import {
   type Word,
 } from "./core.js";
 import { hasClaudeCli, pickWithAI, type AIPicks, type Moment } from "./pick.js";
+import { resolveTool } from "./tools.js";
 import { transcribeLocal, WHISPER_MODEL } from "./viral.js";
 import { addInboxClip, notify, type PickRecord } from "./watch.js";
 import { excerptFor } from "./taste.js";
@@ -81,7 +82,7 @@ const DRAIN_MAX_MS = 90_000;
 const CUT_WAIT_MAX_MS = 5 * 60_000;
 /** `clipsfarm live` ends its process, and any cut with it, so it waits this much longer before it takes a cut for stuck. */
 const EXIT_WAIT_MAX_MS = 30 * 60_000;
-/** Longest a playlist read, a metadata lookup or a whisper pass may take inside the follow loop. Past it the read counts as a failure and is retried. */
+/** Longest a playlist read, a metadata lookup or a whisper pass may take. Past it a read of the follow loop counts as a failure and is retried. */
 const FETCH_LIMIT_MS = 30_000;
 const PEEK_LIMIT_MS = 90_000;
 const TRANSCRIBE_LIMIT_MS = 180_000;
@@ -541,9 +542,10 @@ async function transcribeSegments(segs: HlsSegment[], signal?: AbortSignal): Pro
 }
 
 export const realDeps: LiveDeps = {
-  getInfo: (url, fresh) => {
+  getInfo: async (url, fresh) => {
     if (fresh) forgetRawInfo(url);
-    return getRawInfo(url);
+    await resolveTool("yt-dlp"); // a first use downloads it, which is not part of the time limit
+    return limited(realDeps, (signal) => getRawInfo(url, signal), PEEK_LIMIT_MS, "The metadata lookup");
   },
   peekInfo: (url, signal) =>
     limiter.run(() => withRetry(() => ytdlp(["-J", "--no-playlist", "--no-warnings", url], undefined, signal), signal), signal).then((s) => JSON.parse(s) as RawInfo),
@@ -695,6 +697,42 @@ class Interrupted extends Error {
   }
 }
 
+/**
+ * Runs a network or whisper call with a time limit (measured with `deps.sleep`). A `stop` signal ends it early with
+ * `Interrupted`. `work` gets a signal that is aborted when the limit passes, when it is stopped and when it settles, so
+ * the abandoned call really stops (and frees its queue slot). The timer starts after one turn of the event loop, so a
+ * call that returns at once never starts it.
+ */
+function limited<T>(deps: Pick<LiveDeps, "sleep">, work: (signal: AbortSignal) => Promise<T>, limitMs: number, what: string, stop?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (stop?.aborted) return reject(new Interrupted());
+    const ac = new AbortController();
+    let over = false;
+    let timer: NodeJS.Immediate | undefined;
+    const end = (settle: () => void) => {
+      if (over) return;
+      over = true;
+      ac.abort();
+      if (timer) clearImmediate(timer);
+      stop?.removeEventListener("abort", onStop);
+      settle();
+    };
+    const onStop = () => end(() => reject(new Interrupted()));
+    stop?.addEventListener("abort", onStop);
+    timer = setImmediate(() => {
+      timer = undefined;
+      void deps.sleep(limitMs, ac.signal).then(() => end(() => reject(new Error(`${what} timed out after ${Math.round(limitMs / 1000)} s`))), () => {});
+    });
+    let p: Promise<T>;
+    try {
+      p = work(ac.signal);
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    p.then((v) => end(() => resolve(v)), (e) => end(() => reject(e)));
+  });
+}
+
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const clock12 = (ms: number) => new Date(ms).toLocaleTimeString("en-GB");
 
@@ -834,42 +872,16 @@ async function startFollow(opts: FollowOptions, reserve: (id: string) => void): 
     aiAbort.abort();
   };
 
-  // Runs a network or whisper call with a time limit (measured with deps.sleep). While listening it also gives way
-  // to a stop request. `work` gets a signal that is aborted when the limit passes, when a stop request interrupts it
-  // and when it settles, so the abandoned call really stops (and frees its queue slot). A call made while draining
-  // gets at most the time left until the drain deadline (and at least a second). The timer starts after one turn
-  // of the event loop, so a call that returns at once never starts it.
+  // A time-limited read. While listening it gives way to a stop request; while draining it gets at most the time left
+  // until the drain deadline (and at least a second).
   const bounded = <T>(work: (signal: AbortSignal) => Promise<T>, normalLimitMs: number, what: string): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-      const limitMs = phase === "draining" ? Math.max(1000, Math.min(normalLimitMs, DRAIN_MAX_MS - (deps.now() - drainStart))) : normalLimitMs;
-      const ac = new AbortController();
-      let over = false;
-      let timer: NodeJS.Immediate | undefined;
-      const end = (settle: () => void) => {
-        if (over) return;
-        over = true;
-        ac.abort();
-        if (timer) clearImmediate(timer);
-        stopAbort.signal.removeEventListener("abort", onStop);
-        settle();
-      };
-      const onStop = () => end(() => reject(new Interrupted()));
-      if (phase === "listening") {
-        if (stopAbort.signal.aborted) return reject(new Interrupted());
-        stopAbort.signal.addEventListener("abort", onStop);
-      }
-      timer = setImmediate(() => {
-        timer = undefined;
-        void deps.sleep(limitMs, ac.signal).then(() => end(() => reject(new Error(`${what} timed out after ${Math.round(limitMs / 1000)} s`))), () => {});
-      });
-      let p: Promise<T>;
-      try {
-        p = work(ac.signal);
-      } catch (e) {
-        p = Promise.reject(e);
-      }
-      p.then((v) => end(() => resolve(v)), (e) => end(() => reject(e)));
-    });
+    limited(
+      deps,
+      work,
+      phase === "draining" ? Math.max(1000, Math.min(normalLimitMs, DRAIN_MAX_MS - (deps.now() - drainStart))) : normalLimitMs,
+      what,
+      phase === "listening" ? stopAbort.signal : undefined,
+    );
 
   // Waits for cuts already running, at most CUT_WAIT_MAX_MS: a cut that hangs must not hang the follow.
   // The wait is one budget per follow: once it has given up, later calls return at once.
@@ -1284,39 +1296,51 @@ export function followOptionsFromFlags(pos: string[], flags: Record<string, stri
   };
 }
 
-/** `clipsfarm live`: runs a follow in the foreground, one line per event. Ctrl+C finishes clips already triggered. */
+/**
+ * `clipsfarm live`: runs a follow in the foreground, one line per event. Ctrl+C finishes clips already triggered; a second
+ * one, SIGTERM and SIGHUP end the command and every program it is running. Exit code 1 when clips were due and none was made.
+ */
 export async function liveCommand(pos: string[], flags: Record<string, string | true>, outDir: string): Promise<void> {
   const opts = followOptionsFromFlags(pos, flags, outDir);
   const out = (s: string) => console.log(`${clock12(Date.now())}  ${s}`);
-  const handle = await followLive({
-    ...opts,
-    onEvent: (e) => {
-      const mark = { started: "●", heard: "…", trigger: "★", skipped: "–", ai: "✦", clip: "✓", clip_failed: "✗", warning: "⚠", stopped: "■" }[e.type];
-      out(`${mark} ${e.message}`);
-    },
-  });
-  let interrupted = false;
+  let handle: FollowHandle | undefined;
+  let quitting: Promise<void> | undefined;
+  const quit = (code: number) => (quitting ??= killChildren().then(() => process.exit(code)));
   shieldChildren();
+  let interrupted = false;
   process.on("SIGINT", () => {
-    if (interrupted) {
-      killChildren();
-      process.exit(130);
-    }
+    if (interrupted || !handle) return void quit(130); // still looking the stream up: there is nothing to finish
     interrupted = true;
     out("Stopping: finishing clips already triggered (Ctrl+C again to quit now).");
     void handle.stop();
   });
+  process.on("SIGTERM", () => void quit(143));
+  process.on("SIGHUP", () => void quit(129));
+  try {
+    handle = await followLive({
+      ...opts,
+      onEvent: (e) => {
+        const mark = { started: "●", heard: "…", trigger: "★", skipped: "–", ai: "✦", clip: "✓", clip_failed: "✗", warning: "⚠", stopped: "■" }[e.type];
+        out(`${mark} ${e.message}`);
+      },
+    });
+  } catch (e) {
+    await (quitting ?? killChildren());
+    throw e;
+  }
   // Whoever reads our output is gone (`| tee` ends on the same Ctrl+C). Unhandled, the next line printed would crash us with clips unfinished.
-  process.stdout.on("error", () => void handle.stop());
+  process.stdout.on("error", () => void handle?.stop());
   await handle.done;
   const { pending } = handle.status();
   if (pending) out(`Waiting for ${pending} clip${pending === 1 ? "" : "s"} still being cut (Ctrl+C to quit now).`);
   await Promise.race([handle.cuts(), realDeps.sleep(EXIT_WAIT_MAX_MS)]);
+  await quitting; // a signal is ending the command: clips that failed because of it are not a result
+  const stuck = handle.status().pending;
+  if (stuck) out(`Gave up on ${stuck} clip${stuck === 1 ? "" : "s"} that never finished.`);
+  await killChildren();
   const s = handle.status();
-  if (s.pending) out(`Gave up on ${s.pending} clip${s.pending === 1 ? "" : "s"} that never finished.`);
   out(`${s.clips.length} clip${s.clips.length === 1 ? "" : "s"} made${s.clips.length ? `:\n${s.clips.map((c) => `  ${c}`).join("\n")}` : "."}`);
-  killChildren();
-  await exitWhenPrinted(s.reason?.startsWith("error") ? 1 : undefined);
+  await exitWhenPrinted(s.reason?.startsWith("error") || (s.triggers > 0 && !s.clips.length) ? 1 : undefined);
 }
 
 // ---------- MCP ----------

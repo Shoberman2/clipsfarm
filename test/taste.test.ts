@@ -152,16 +152,39 @@ test("loading is tolerant: missing, broken, older and half-valid files", async (
   assert.equal(await readFile(path.join(home, "taste.json.corrupt"), "utf8"), "garbage", "the unreadable file is kept aside");
 });
 
-test("a second damaged taste.json does not replace the copy kept from the first", async () => {
+test("a second damaged taste.json does not replace the copy kept from the first", async (t) => {
   const home = tmp();
   const file = path.join(home, "taste.json");
   const store = createTasteStore({ home });
+  t.mock.timers.enable({ apis: ["Date"] }); // all in one millisecond
   for (const text of ["first damaged", "second damaged", "third damaged"]) {
     writeFileSync(file, text);
     await store.add([entry(1)]);
   }
   const kept = readdirSync(home).filter((f) => f.startsWith("taste.json.corrupt")).map((f) => readFileSync(path.join(home, f), "utf8"));
   assert.deepEqual(kept.sort(), ["first damaged", "second damaged", "third damaged"]);
+});
+
+test("a taste.json with entries that can't be used is kept as it was before it is written without them", async () => {
+  const home = tmp();
+  const file = path.join(home, "taste.json");
+  const store = createTasteStore({ home });
+  const kept = () => readdirSync(home).filter((f) => f.startsWith("taste.json.corrupt"));
+  const partly = JSON.stringify({ version: 1, entries: [decided(1, "keep"), { hook: "its path is gone", decision: "keep" }] });
+  writeFileSync(file, partly);
+  // A change that fails writes nothing, so there is nothing to keep yet.
+  await assert.rejects(store.decide("no such clip", "keep"));
+  assert.equal(readFileSync(file, "utf8"), partly);
+  assert.deepEqual(kept(), []);
+  await store.add([entry(2)]);
+  assert.equal((await store.list()).length, 2);
+  assert.equal(readFileSync(path.join(home, "taste.json.corrupt"), "utf8"), partly);
+  // The file is whole again: no more copies.
+  await store.add([entry(3)]);
+  assert.equal(kept().length, 1);
+  writeFileSync(file, '{"entries": 5}');
+  await store.add([entry(4)]);
+  assert.equal(readFileSync(path.join(home, "taste.json.corrupt-2"), "utf8"), '{"entries": 5}');
 });
 
 test("a taste.json that can't be opened is an error and keeps its decisions", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {

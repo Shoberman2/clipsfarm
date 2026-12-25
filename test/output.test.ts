@@ -1,7 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ClipJob } from "../src/core.js";
@@ -19,7 +19,7 @@ const url = a[a.length - 1];
 const id = new URL(url).searchParams.get("v");
 if (a.includes("--version")) console.log("2026.12.01");
 else if (a.includes("--help")) console.log("usage");
-else if (a.includes("-J")) console.log(JSON.stringify({ id, title: "Same Title", channel: "C", duration: 600 }));
+else if (a.includes("-J")) console.log(JSON.stringify({ id, title: "Same Title", channel: "C", duration: 600, ...(id === "live" ? { is_live: true, formats: [{ url: "http://fake/list", protocol: "m3u8", vcodec: "h264", acodec: "aac", height: 90 }] } : {}) }));
 else {
   if (id === "broken") process.exit(1);
   // The same path written by two jobs at once would show up as one job's text.
@@ -109,6 +109,55 @@ test("a failed or deleted clip gives its name back", { skip }, async () => {
   assert.ok(!existsSync(path.join(dir, "hook_2.mp4")));
 });
 
+test("a clip goes back to its own file, also when an earlier name has come free", { skip }, async () => {
+  const dir = folder("own");
+  const b = job("bbb", 5, 9, { label: "hook" });
+  await createClip(job("aaa", 60, 80, { label: "hook" }), dir);
+  assert.equal(path.basename((await createClip(b, dir)).path!), "hook_2.mp4");
+  await createClip({ ...b, maxHeight: 480 }, dir, new Set([path.join(realpathSync(dir), "hook_2.mp4")]));
+  rmSync(path.join(dir, "hook.mp4"));
+  // hook_2 holds this very job and hook_3 another version of the clip; hook is free.
+  assert.equal(path.basename((await createClip(b, dir)).path!), "hook_2.mp4");
+  assert.equal(path.basename((await createClip({ ...b, maxHeight: 480 }, dir)).path!), "hook_3.mp4");
+  assert.equal(path.basename((await createClip({ ...b, maxHeight: 720 }, dir)).path!), "hook_2.mp4", "a new version replaces the clip, not the free name");
+  assert.deepEqual(names(dir), ["hook_2.mp4", "hook_3.mp4"]);
+});
+
+test("a damaged record never costs a finished clip", { skip }, async () => {
+  for (const [i, damaged] of ['{"hook.mp4": {"cl', "", "null", "[]", "7", '{"hook.mp4": null}'].entries()) {
+    const dir = folder(`damaged-${i}`);
+    await createClip(job("aaa", 60, 80, { label: "hook" }), dir);
+    writeFileSync(path.join(dir, ".clipsfarm.json"), damaged);
+    const b = await createClip(job("bbb", 5, 9, { label: "hook" }), dir);
+    assert.ok(b.ok, `${damaged}: ${b.error}`);
+    assert.deepEqual(clips(dir), { "hook.mp4": "aaa *60-80 1080", "hook_2.mp4": "bbb *5-9 1080" }, damaged);
+    // The record is whole again and knows the new clip.
+    assert.equal((await createClip(job("bbb", 5, 9, { label: "hook" }), dir)).path, b.path);
+  }
+});
+
+test("the order of a job's fields does not make it another job", { skip }, async () => {
+  const dir = folder("order");
+  const low = job("aaa", 60, 80, { label: "hook", maxHeight: 480, corrections: [{ from: "a", to: "b" }] });
+  const made = await createClips([low, { ...low, maxHeight: 720 }], dir);
+  // The version in the second file, written the other way round: it must find that file, not the first one.
+  const second = made.find((r) => r.path!.endsWith("hook_2.mp4"))!;
+  const turned = Object.fromEntries(Object.entries({ ...second.job, corrections: [{ to: "b", from: "a" }] }).reverse()) as unknown as ClipJob;
+  assert.equal((await createClip(turned, dir)).path, second.path);
+});
+
+test("a folder reached through a link is the same folder", { skip }, async () => {
+  const dir = folder("real");
+  const link = folder("link");
+  mkdirSync(dir);
+  symlinkSync(dir, link);
+  const r = await Promise.all([createClip(job("aaa", 60, 80, { label: "hook" }), dir), createClip(job("bbb", 5, 9, { label: "hook" }), link)]);
+  assert.deepEqual(names(dir), ["hook.mp4", "hook_2.mp4"]);
+  // Each result names the folder as it was asked for, and its file holds that very clip.
+  assert.deepEqual(r.map((x) => path.dirname(x.path!)), [dir, link]);
+  assert.deepEqual(r.map((x) => readFileSync(x.path!, "utf8")), ["aaa *60-80 1080", "bbb *5-9 1080"]);
+});
+
 test("two clipsfarm processes at once do not write one file", { skip }, async () => {
   const dir = folder("processes");
   const cli = (v: string) =>
@@ -122,13 +171,16 @@ test("two clipsfarm processes at once do not write one file", { skip }, async ()
   assert.deepEqual(Object.values(made).sort(), ["aaa *60-80 1080", "bbb *60-80 1080", "ccc *60-80 1080"]);
 });
 
+const T0 = Date.parse("2026-12-06T18:00:00.000Z");
+const iso = (sec: number) => new Date(T0 + sec * 1000).toISOString();
+
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0 && spawnSync("ffprobe", ["-version"]).status === 0;
 
 test("viral clips and roundups that share a title keep their own files", { skip: skip || (!hasFfmpeg && "ffmpeg or ffprobe not installed") }, async () => {
   const dir = folder("viral");
   const src = path.join(root, "src.mp4");
   spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=1", "-c:v", "libx264", "-preset", "ultrafast", src]);
-  const cut = async (j: ClipJob) => ({ ok: true, job: j, path: src, durationSec: 1, elapsedMs: 1, sourceStart: 60, videoTitle: "Same Title", videoId: j.url.slice(-3) });
+  const cut = async (j: ClipJob) => ({ ok: true, job: j, path: src, durationSec: Number(j.end) - Number(j.start), elapsedMs: 1, sourceStart: Number(j.start), videoTitle: "Same Title", videoId: j.url.slice(-3) });
   // No label: the name is the title and the start, so another end or another video asks for the same one.
   const viral = (v: string, end: number) => createViralClip({ ...job(v, 60, end), style: "viral", captions: false }, dir, { cut });
   const made = await Promise.all([viral("aaa", 80), viral("aaa", 95), viral("bbb", 80)]);
@@ -143,4 +195,29 @@ test("viral clips and roundups that share a title keep their own files", { skip:
   assert.deepEqual([one, two].map((r) => path.basename(r.path!)), ["best-of_roundup.mp4", "best-of_2_roundup.mp4"]);
   // Running it again with a caption fixed is how a roundup is corrected: it replaces the first.
   assert.equal((await roundup("aaa", [{ from: "a", to: "b" }])).path, one.path);
+  // So does the same roundup with a link written another way.
+  assert.equal((await roundup("short-link/aaa")).path, one.path);
+});
+
+test("a live clip is the moment it shows, not the words it was asked with", { skip: skip || (!hasFfmpeg && "ffmpeg or ffprobe not installed") }, async (t) => {
+  const dir = folder("live");
+  const seg = path.join(root, "seg.ts");
+  spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-f", "mpegts", seg]);
+  // The stream's window: 10 segments of 2 s that end `edge` seconds after T0. Clips are copied from the segment they start in.
+  let edge = 100;
+  t.mock.method(globalThis, "fetch", async (url: string) =>
+    new Response(url === "http://fake/list" ? `#EXT-X-PROGRAM-DATE-TIME:${iso(edge - 20)}\n${"#EXTINF:2.0,\nhttp://fake/seg\n".repeat(10)}` : readFileSync(seg)));
+  const styles: [string, Partial<ClipJob>][] = [["", {}], ["_vertical", { vertical: true }], ["_viral", { style: "viral", captions: false }]];
+  const make = (start: string | number, end: string) =>
+    Promise.all(styles.map(async ([, extra]) => {
+      const r = await createClip(job("live", start, end, { label: "hook", ...extra }), dir);
+      assert.ok(r.ok, JSON.stringify(r));
+      return path.basename(r.path!);
+    }));
+  const files = (n: string) => styles.map(([ending]) => `hook${n}${ending}.mp4`);
+  edge = 100;
+  assert.deepEqual(await make(-3, "now"), files(""));
+  edge = 101;
+  assert.deepEqual(await make(-3, "now"), files("_2"), "the same words a moment later are another moment");
+  assert.deepEqual(await make(iso(97), iso(100)), files(""), "the first moment, asked for by the clock");
 });

@@ -132,7 +132,7 @@ async function load(): Promise<State> {
   if (text === undefined) return { watches: [], seen: {}, inbox: [] };
   try {
     const s = JSON.parse(text) as State;
-    if (Array.isArray(s.watches) && Array.isArray(s.inbox) && s.seen && typeof s.seen === "object") return s;
+    if (Array.isArray(s.watches) && Array.isArray(s.inbox) && s.seen && typeof s.seen === "object" && !Array.isArray(s.seen)) return s;
   } catch {
     // Not JSON: told below.
   }

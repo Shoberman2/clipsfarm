@@ -111,7 +111,7 @@ const everyUse: [string, () => Promise<unknown>][] = [
 
 test("a damaged state.json is left as it is and every use of it says so", async () => {
   const good = JSON.stringify({ watches: [{ id: "a", query: "a", everyMinutes: 60, createdAt: "2026-12-01" }], seen: { a: ["v1"] }, inbox: [] });
-  for (const damaged of [good.slice(0, -9), "", "null", "[]", '{"watches":[]}']) {
+  for (const damaged of [good.slice(0, -9), "", "null", "[]", '{"watches":[]}', '{"watches":[],"seen":[],"inbox":[]}']) {
     writeFileSync(stateFile, damaged);
     for (const [name, use] of everyUse) {
       await assert.rejects(use, (e: Error) => e.message.includes(stateFile) && /damaged/.test(e.message), `${name} with ${JSON.stringify(damaged)}`);

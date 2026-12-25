@@ -280,7 +280,7 @@ export async function createRoundup(job: RoundupJob, outDir: string, deps: Round
     const offsets = startOffsets(durations);
 
     const warnings: string[] = parts.flatMap((r, i) => (r.warnings ?? []).map((w) => `Segment ${i + 1}: ${w}`));
-    const output = { dir: outDir, name: slug(job.label ?? job.title), ending: "_roundup.mp4", clip: job.segments.map((s) => clipKey(s)), job };
+    const output = { dir: outDir, name: slug(job.label ?? job.title), ending: "_roundup.mp4", clip: parts.map((r) => clipKey(r)), job };
     const dest = await withOutput(output, async (dest) => {
       warnings.push(...(await limiter.run(() => joinParts(files, durations, dest, deps))));
     });
