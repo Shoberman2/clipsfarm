@@ -45,8 +45,9 @@ function pickFile({ name, ending, taken }: OutputRequest, dir: string, { clip, j
       f.startsWith(name) && f.endsWith(ending) && /^(_\d+)?$/.test(f.slice(name.length, -ending.length)) &&
       record[f].clip === clip && existsSync(path.join(dir, f)),
   );
-  const mine = same.find((f) => record[f].job === job) ?? (same.length === 1 ? same[0] : undefined);
-  if (mine && !taken?.has(path.join(dir, mine))) return mine;
+  const free = same.filter((f) => !taken?.has(path.join(dir, f)));
+  const mine = free.find((f) => record[f].job === job) ?? (same.length === 1 ? free[0] : undefined);
+  if (mine) return mine;
   for (let n = 1; ; n++) {
     const file = `${name}${n > 1 ? `_${n}` : ""}${ending}`;
     if (!existsSync(path.join(dir, file)) && !taken?.has(path.join(dir, file))) return file;
@@ -82,7 +83,7 @@ export async function withOutput(o: OutputRequest, render: (file: string) => Pro
       return full;
     }).catch(async (e) => {
       // The lock can't be had (a crash can hold it for two minutes). The clip is finished: it gets a name nothing else ever asks for.
-      const full = path.join(dir, `${o.name}_x${stem.slice(-6)}${o.ending}`);
+      const full = path.join(dir, `${o.name}_x${stem.slice(-12)}${o.ending}`);
       await rename(path.join(dir, `${stem}.mp4`), full).catch(() => {
         throw e;
       });

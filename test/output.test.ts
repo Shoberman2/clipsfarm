@@ -229,8 +229,10 @@ test("the same version asked for twice in a batch does not take the file of anot
     for (const height of heights) await withOutput({ ...hook(dir, "a"), options: { height }, taken }, write(String(height)));
   };
   await batch(480, 720);
-  await batch(480, 480);
-  assert.deepEqual(clips(dir), { "hook.mp4": "480", "hook_2.mp4": "720", "hook_3.mp4": "480" });
+  for (let again = 0; again < 2; again++) {
+    await batch(480, 480);
+    assert.deepEqual(clips(dir), { "hook.mp4": "480", "hook_2.mp4": "720", "hook_3.mp4": "480" });
+  }
 });
 
 // Waits out the ten seconds withOutput gives a lock: a crash can hold one for two minutes.
@@ -239,7 +241,7 @@ test("a finished clip is kept when the folder's lock can't be had, and replaces 
   await withOutput(hook(dir, "a"), write("a"));
   await withLock(dir, ".clipsfarm", async () => {
     const [again, other] = await Promise.all([withOutput(hook(dir, "a"), write("a again")), withOutput(hook(dir, "b"), write("b"))]);
-    for (const f of [again, other]) assert.match(path.basename(f), /^hook_x[0-9a-f]{6}\.mp4$/);
+    for (const f of [again, other]) assert.match(path.basename(f), /^hook_x[0-9a-f]{12}\.mp4$/);
     assert.equal(readFileSync(again, "utf8") + readFileSync(other, "utf8"), "a againb");
   });
   assert.equal(clips(dir)["hook.mp4"], "a");

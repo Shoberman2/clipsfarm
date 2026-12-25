@@ -604,14 +604,13 @@ export async function runWatch(id: string): Promise<RunReport> {
   }
 
   await update((s) => {
-    // Another run of this watch may have finished first: what it found, and what was done with it since, stays.
-    const done = new Set(s.seen[id]);
-    s.seen[id] = [...new Set([...done, ...handled])];
+    s.seen[id] = [...new Set([...(s.seen[id] ?? []), ...handled])];
     for (const item of newItems) {
-      if (done.has(item.status === "live" ? `live:${item.videoId}` : item.videoId)) continue;
-      const idx = s.inbox.findIndex((i) => i.watchId === id && i.videoId === item.videoId);
-      if (idx >= 0) s.inbox[idx] = item;
-      else s.inbox.push(item);
+      const same = (i: InboxItem) => i.watchId === id && i.videoId === item.videoId;
+      const idx = s.inbox.findIndex(same);
+      if (idx < 0) s.inbox.push(item);
+      // An entry that changed since this run began was written by another run, or marked by you: it stays.
+      else if (JSON.stringify(s.inbox[idx]) === JSON.stringify(state.inbox.find(same))) s.inbox[idx] = item;
     }
     const w = s.watches.find((x) => x.id === id);
     if (w) w.lastRunAt = new Date(now).toISOString();
