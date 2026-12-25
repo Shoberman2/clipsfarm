@@ -222,6 +222,19 @@ test("a record that can't be saved does not fail a finished clip", { skip }, asy
   assert.deepEqual(hidden(dir), [RECORD]);
 });
 
+// Waits out the ten seconds withOutput gives a lock: a crash can hold one for two minutes.
+test("a finished clip is kept when the folder's lock can't be had, and replaces nothing", async () => {
+  const dir = folder("locked");
+  await withOutput(hook(dir, "a"), write("a"));
+  await withLock(dir, ".clipsfarm", async () => {
+    const [again, other] = await Promise.all([withOutput(hook(dir, "a"), write("a again")), withOutput(hook(dir, "b"), write("b"))]);
+    assert.deepEqual([again, other].map((f) => path.basename(f)).sort(), ["hook_2.mp4", "hook_3.mp4"]);
+    assert.equal(readFileSync(again, "utf8") + readFileSync(other, "utf8"), "a againb");
+  });
+  assert.equal(clips(dir)["hook.mp4"], "a");
+  assert.deepEqual(hidden(dir), [RECORD]);
+});
+
 test("the post description goes next to the clip, under the name the clip got", { skip }, async () => {
   const dir = folder("description");
   const r = await createClips([job("aaa", 1, 9, { label: "hook", description: "about aaa" }), job("bbb", 1, 9, { label: "hook", description: "about bbb" })], dir);

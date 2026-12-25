@@ -5,8 +5,8 @@
  * file, and any other clip gets the next free name (`hook.mp4`, then `hook_2.mp4`).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { withLock, writeFileAtomic } from "./lock.js";
 
@@ -57,6 +57,21 @@ function pickFile({ name, ending, taken }: OutputRequest, dir: string, { clip, j
 const inOrder = (_key: string, v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v;
 
+/** The lock could not be had (a crash can hold it for two minutes). The clip is finished: it gets the first name no file has, and no record. */
+async function keepAnyway({ name, ending, taken }: OutputRequest, dir: string, finished: string, why: Error): Promise<string> {
+  for (let n = 1; existsSync(finished); n++) {
+    const full = path.join(dir, `${name}${n > 1 ? `_${n}` : ""}${ending}`);
+    try {
+      await copyFile(finished, full, constants.COPYFILE_EXCL);
+      taken?.add(full);
+      return full;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") break;
+    }
+  }
+  throw why;
+}
+
 /**
  * Runs `render` with a temporary file in the output folder, then gives the finished clip its name and returns that path.
  * Files `render` makes next to it must start with its name without ".mp4": what is left of them is removed.
@@ -80,7 +95,7 @@ export async function withOutput(o: OutputRequest, render: (file: string) => Pro
       // The clip is done by now, whatever happens to the record. An old one could say something wrong about this file: better none.
       await writeFileAtomic(index, JSON.stringify(record, null, 1)).catch(() => rm(index, { force: true })).catch(() => {});
       return full;
-    });
+    }).catch((e: Error) => keepAnyway(o, dir, path.join(dir, `${stem}.mp4`), e));
   } finally {
     const left = (await readdir(dir).catch(() => [])).filter((f) => f.startsWith(stem));
     for (const f of left) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => {});
