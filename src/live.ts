@@ -24,10 +24,8 @@ import {
   formatTime,
   getRawInfo,
   hasCommand,
-  killChildren,
   limiter,
   primeRawInfo,
-  shieldChildren,
   withRetry,
   ytdlp,
   type ClipJob,
@@ -37,6 +35,7 @@ import {
   type TranscriptSegment,
   type Word,
 } from "./core.js";
+import { killChildren, shieldChildren } from "./children.js";
 import { hasClaudeCli, pickWithAI, type AIPicks, type Moment } from "./pick.js";
 import { resolveTool } from "./tools.js";
 import { transcribeLocal, WHISPER_MODEL } from "./viral.js";

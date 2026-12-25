@@ -7,6 +7,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { exec, type HlsSegment, type RawInfo } from "../../src/core.js";
 import { liveCommand, realDeps } from "../../src/live.js";
+import { runClaude } from "../../src/pick.js";
 
 const [scenario, dir] = process.argv.slice(2);
 const SPEED = scenario === "lookup" ? 1 : 300;
@@ -39,8 +40,14 @@ Object.assign(realDeps, {
     if (scenario === "fails") return { ok: false, job, error: "no luck", elapsedMs: 1 };
     // Programs that end only when they are killed: one that clipsfarm started and one which that one started.
     if (scenario === "stubborn" || scenario === "windows") await exec("sh", [path.join(dir, "bin", "yt-dlp"), "both"]);
+    if (scenario === "claude") await runClaude("which moments?", 60_000);
+    // A program that is over at once and leaves one that it started running.
+    if (scenario === "leftover") {
+      await exec("sh", ["-c", `sh '${path.join(dir, "bin", "yt-dlp")}' child > /dev/null 2>&1 &`]);
+      while (!existsSync(path.join(dir, "bin", "pids"))) await wait(20);
+    }
     // A stand-in for ffmpeg: a child process that needs a while and writes the clip at the end.
-    if (scenario !== "flush") await exec("sh", ["-c", `sleep 3; echo clip > '${file}'`]);
+    if (scenario !== "flush") await exec("sh", ["-c", `sleep ${scenario === "leftover" ? 1.5 : 3}; echo clip > '${file}'`]);
     return { ok: true, job, path: file, elapsedMs: 1 };
   },
   record: async () => {

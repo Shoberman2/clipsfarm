@@ -1,21 +1,21 @@
 /**
  * Names for finished clips. A name comes from the job (its label, or the video and the time), so two different clips
- * can ask for the same one. `.clipsfarm.json` in the output folder remembers which clip each file holds: the same clip
- * made again replaces its own file, and a different clip gets the next free name (`hook.mp4`, then `hook_2.mp4`).
+ * can ask for the same one. A clip is rendered to a hidden temporary file and gets its name only when it is finished.
+ * `.clipsfarm.json` in the output folder records which clip each file holds: the same clip made again replaces its own
+ * file, and any other clip gets the next free name (`hook.mp4`, then `hook_2.mp4`).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, realpath } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { processAlive, readSaved, withLock, writeFileAtomic } from "./lock.js";
+import { withLock, writeFileAtomic } from "./lock.js";
 
-interface Owner {
+/** What the record says about one file. */
+interface Made {
   /** The video and the moment. */
   clip: string;
-  /** Hash of the clip and the whole job: tells two versions of one moment apart. */
+  /** Hash of the clip and the job's options: tells two versions of one moment apart. */
   job: string;
-  /** The process writing the file right now. */
-  pid?: number;
 }
 
 export interface OutputRequest {
@@ -24,49 +24,32 @@ export interface OutputRequest {
   name: string;
   /** What follows the name, e.g. "_viral.mp4". */
   ending: string;
-  /** What makes it the same clip as an earlier one. */
+  /** What makes it the same clip as an earlier one (see `clipKey`). */
   clip: unknown;
-  job: unknown;
-  /** Files this batch has already used: no two jobs of one batch share a file. */
+  /** Everything else the job asks for. */
+  options: unknown;
+  /** The files this batch has made: no two jobs of one batch share a file. */
   taken?: Set<string>;
 }
 
-/** Files this process is writing right now, by their real path: a folder can be reached under several names. */
-const writing = new Set<string>();
-
-/**
- * The record of `dir`. A folder without one is a fresh start. A damaged one can't say what the clips already there are,
- * so each of them counts as some unknown clip and is left alone.
- */
-async function readOwners(dir: string, index: string): Promise<Record<string, Owner>> {
-  const text = await readSaved(index);
-  if (text === undefined) return {};
-  try {
-    const owners: unknown = JSON.parse(text);
-    if (owners && typeof owners === "object" && !Array.isArray(owners)) return owners as Record<string, Owner>;
-  } catch {
-    // Not JSON: damaged like the rest.
-  }
-  return Object.fromEntries((await readdir(dir)).filter((f) => f.endsWith(".mp4")).map((f) => [f, { clip: "", job: "" }]));
+/** The entries of the record that can be used. A file without one, whatever the reason, holds an unknown clip. */
+async function readRecord(index: string): Promise<Record<string, Made>> {
+  const saved: unknown = await readFile(index, "utf8").then((text) => JSON.parse(text)).catch(() => undefined);
+  return Object.fromEntries(Object.entries(saved ?? {}).filter(([, m]) => typeof m?.clip === "string" && typeof m.job === "string"));
 }
 
-/** The file this very job made before, else one that holds the same clip, else the first free name. */
-function pickFile({ name, ending, taken }: OutputRequest, dir: string, clip: string, job: string, owners: Record<string, Owner>): string {
-  const inUse = (file: string) => {
-    const full = path.join(dir, file);
-    const pid = owners[file]?.pid;
-    return taken?.has(full) || writing.has(full) || (pid !== undefined && pid !== process.pid && processAlive(pid));
-  };
-  const mine = Object.keys(owners).filter(
+/** The file this very job made before, else the only one that holds the same clip, else the first name no file has. */
+function pickFile({ name, ending, taken }: OutputRequest, dir: string, { clip, job }: Made, record: Record<string, Made>): string {
+  const same = Object.keys(record).filter(
     (f) =>
       f.startsWith(name) && f.endsWith(ending) && /^(_\d+)?$/.test(f.slice(name.length, -ending.length)) &&
-      owners[f]?.clip === clip && !inUse(f) && existsSync(path.join(dir, f)),
+      record[f].clip === clip && !taken?.has(path.join(dir, f)) && existsSync(path.join(dir, f)),
   );
-  if (mine.length) return mine.find((f) => owners[f].job === job) ?? mine[0];
+  const mine = same.find((f) => record[f].job === job) ?? (same.length === 1 ? same[0] : undefined);
+  if (mine) return mine;
   for (let n = 1; ; n++) {
     const file = `${name}${n > 1 ? `_${n}` : ""}${ending}`;
-    // A file with no record under the plain name was made before names were remembered: it is replaced, as it always was.
-    if (!inUse(file) && (!existsSync(path.join(dir, file)) || (n === 1 && !(file in owners)))) return file;
+    if (!existsSync(path.join(dir, file)) && !taken?.has(path.join(dir, file))) return file;
   }
 }
 
@@ -74,43 +57,32 @@ function pickFile({ name, ending, taken }: OutputRequest, dir: string, clip: str
 const inOrder = (_key: string, v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v;
 
-/** Runs `write` with the file this clip goes to, and returns that file. When `write` fails the name is free again. */
-export async function withOutput(o: OutputRequest, write: (file: string) => Promise<unknown>): Promise<string> {
-  await mkdir(o.dir, { recursive: true });
-  const dir = await realpath(o.dir).catch(() => path.resolve(o.dir)); // some Windows drives can't tell
-  const clip = JSON.stringify(o.clip);
-  const job = createHash("sha1").update(JSON.stringify([o.clip, o.job], inOrder)).digest("hex").slice(0, 12);
-  const index = path.join(dir, ".clipsfarm.json");
-  const edit = <T>(fn: (owners: Record<string, Owner>) => T): Promise<T> =>
-    withLock(dir, ".clipsfarm", async () => {
-      const owners = await readOwners(dir, index);
-      const result = fn(owners);
-      await writeFileAtomic(index, JSON.stringify(owners, null, 1));
-      return result;
-    });
-
-  let before: Owner | undefined;
-  const file = await edit((owners) => {
-    const picked = pickFile(o, dir, clip, job, owners);
-    before = owners[picked];
-    owners[picked] = { clip, job, pid: process.pid };
-    writing.add(path.join(dir, picked));
-    o.taken?.add(path.join(dir, picked));
-    return picked;
-  });
-  // The caller gets the folder as it was asked for.
-  const full = path.join(path.resolve(o.dir), file);
-  let after = before;
+/**
+ * Runs `render` with a temporary file in the output folder, then gives the finished clip its name and returns that path.
+ * Files `render` makes next to it must start with its name without ".mp4": what is left of them is removed.
+ */
+export async function withOutput(o: OutputRequest, render: (file: string) => Promise<unknown>): Promise<string> {
+  const dir = path.resolve(o.dir);
+  await mkdir(dir, { recursive: true });
+  const stem = `.clipsfarm-${randomUUID()}`;
   try {
-    await write(full);
-    after = { clip, job };
+    await render(path.join(dir, `${stem}.mp4`));
+    const job = createHash("sha1").update(JSON.stringify([o.clip, o.options], inOrder)).digest("hex").slice(0, 12);
+    const made: Made = { clip: JSON.stringify(o.clip), job };
+    const index = path.join(dir, ".clipsfarm.json");
+    return await withLock(dir, ".clipsfarm", async () => {
+      const record = await readRecord(index);
+      const file = pickFile(o, dir, made, record);
+      const full = path.join(dir, file);
+      await rename(path.join(dir, `${stem}.mp4`), full);
+      o.taken?.add(full);
+      record[file] = made;
+      // The clip is done by now, whatever happens to the record. An old one could say something wrong about this file: better none.
+      await writeFileAtomic(index, JSON.stringify(record, null, 1)).catch(() => rm(index, { force: true })).catch(() => {});
+      return full;
+    });
   } finally {
-    writing.delete(path.join(dir, file));
-    // The clip itself is done (or failed) by now: a record that can't be saved must not change that.
-    await edit((owners) => {
-      if (after) owners[file] = after;
-      else delete owners[file];
-    }).catch(() => {});
+    const left = (await readdir(dir).catch(() => [])).filter((f) => f.startsWith(stem));
+    for (const f of left) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => {});
   }
-  return full;
 }

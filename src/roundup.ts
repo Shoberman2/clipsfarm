@@ -16,6 +16,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   checkLength,
   clipKey,
+  clipOptions,
   createViralClip,
   creditLine,
   exec,
@@ -280,9 +281,9 @@ export async function createRoundup(job: RoundupJob, outDir: string, deps: Round
     const offsets = startOffsets(durations);
 
     const warnings: string[] = parts.flatMap((r, i) => (r.warnings ?? []).map((w) => `Segment ${i + 1}: ${w}`));
-    const output = { dir: outDir, name: slug(job.label ?? job.title), ending: "_roundup.mp4", clip: parts.map((r) => clipKey(r)), job };
-    const dest = await withOutput(output, async (dest) => {
-      warnings.push(...(await limiter.run(() => joinParts(files, durations, dest, deps))));
+    const output = { dir: outDir, name: slug(job.label ?? job.title), ending: "_roundup.mp4", clip: parts.map((r) => clipKey(r)), options: { ...job, segments: job.segments.map(clipOptions) } };
+    const dest = await withOutput(output, async (file) => {
+      warnings.push(...(await limiter.run(() => joinParts(files, durations, file, deps))));
     });
 
     const segments: RoundupSegmentInfo[] = parts.map((r, i) => ({

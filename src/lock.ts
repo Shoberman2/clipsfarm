@@ -28,16 +28,6 @@ export interface LockIo {
   windows: boolean;
 }
 
-/** Is a process with this id running on this machine? */
-export function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return codeOf(e) !== "ESRCH"; // EPERM: it exists, we may just not signal it
-  }
-}
-
 const realIo: LockIo = {
   mkdir: (p) => mkdir(p),
   writeFile: (p, text) => writeFile(p, text),
@@ -50,7 +40,14 @@ const realIo: LockIo = {
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   now: () => Date.now(),
   random: () => Math.random(),
-  alive: processAlive,
+  alive: (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return codeOf(e) !== "ESRCH"; // EPERM: it exists, we may just not signal it
+    }
+  },
   windows: process.platform === "win32",
 };
 

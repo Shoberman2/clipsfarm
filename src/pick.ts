@@ -8,8 +8,9 @@
  * them harshly, and anything under MIN_SCORE is dropped: a boring clip is
  * worse than no clip.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { formatTime, killTree, resolveCommand, type TranscriptSegment, type Word } from "./core.js";
+import type { ChildProcess } from "node:child_process";
+import { killTree, startProgram } from "./children.js";
+import { formatTime, resolveCommand, type TranscriptSegment, type Word } from "./core.js";
 
 export interface Moment {
   start: number;
@@ -65,7 +66,7 @@ function launchClaude(): ChildProcess {
   // All args are constants (the prompt goes over stdin), so the shell is safe here.
   const bin = resolveCommand("claude") ?? "claude";
   const shell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-  return spawn(
+  return startProgram(
     shell ? `"${bin}"` : bin,
     ["-p", "--output-format", "json", "--tools", shell ? '""' : "", "--strict-mcp-config", "--no-session-persistence"],
     { stdio: ["pipe", "pipe", "pipe"], shell },

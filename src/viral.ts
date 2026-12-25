@@ -6,15 +6,15 @@
  * drawtext/subtitles filters, because many ffmpeg builds (including Homebrew's)
  * ship without libfreetype/libass. This works with any ffmpeg.
  */
-import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import opentype from "opentype.js";
 import { Resvg } from "@resvg/resvg-js";
 import { exec, hasCommand, withRetry, ytdlp, type Word } from "./core.js";
+import { startProgram } from "./children.js";
 import { mediaInfo } from "./tools.js";
 import { configEnv } from "./env.js";
 import { dropNonSpeech } from "./captions.js";
@@ -278,7 +278,7 @@ export function whisperSupportsCarry(bin: string): Promise<boolean> {
   if (!known) {
     known = new Promise<boolean>((resolve) => {
       let text = "";
-      const p = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "pipe"] });
+      const p = startProgram(bin, ["--help"], { stdio: ["ignore", "pipe", "pipe"] });
       // Help goes to stderr and the exit code varies by build, so read both and ignore the code.
       p.stdout.on("data", (d) => (text += d));
       p.stderr.on("data", (d) => (text += d));
@@ -583,10 +583,8 @@ export async function renderViral(
       ...(await videoEncoder()),
       "-t", duration.toFixed(3),
       "-movflags", "+faststart",
-      // Write to a temp name so a half-rendered file never appears at `dest`.
-      `${dest}.part.mp4`,
+      dest,
     ]);
-    await rename(`${dest}.part.mp4`, dest);
     return { layout: stack ? "stack" : "fit", warnings };
   } finally {
     await rm(tmp, { recursive: true, force: true });

@@ -1,6 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, stat, rename, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -8,15 +7,18 @@ import { renderViral, transcribeLocal, WHISPER_MODEL } from "./viral.js";
 import { buildVocabulary, cleanCaptionWords, vocabularyPrompt, type CaptionFix } from "./captions.js";
 import { makePreview } from "./preview.js";
 import { configEnv } from "./env.js";
+import { killTree, startProgram } from "./children.js";
 import { withOutput, type OutputRequest } from "./output.js";
 import { ffmpegLocation, hasTool, healYtdlp, isToolName, resolveTool } from "./tools.js";
 import { parseFocus, type Focus } from "./stack.js";
+
+export { killTree };
 
 export interface ClipJob {
   url: string;
   start: string | number;
   end: string | number;
-  /** Used for the output filename. Defaults to `<videoId>_<start>-<end>`. When a different clip already has that name, `_2`, `_3`… is added. */
+  /** Used for the output filename. Defaults to `<videoId>_<start>-<end>`. When another file already has that name, `_2`, `_3`… is added. */
   label?: string;
   /** 9:16 (1080x1920) for Shorts / Reels / TikTok: the whole frame on black, never cropped. */
   vertical?: boolean;
@@ -230,72 +232,6 @@ export const hasCommand = (bin: string) => (isToolName(bin) ? hasTool(bin) : res
 const KILL_GRACE_MS = 5000;
 
 /**
- * Stops a child. On Windows `taskkill /T /F` ends the child and everything it started (npm's `.cmd` shims run
- * through a shell, and killing only the shell leaves the real program running). Everywhere else it is `p.kill(signal)`.
- */
-export function killTree(p: ChildProcess, signal?: NodeJS.Signals): void {
-  // A child that never started has no pid, and `kill()` on it can signal this very process: nothing to stop.
-  if (p.pid === undefined) return;
-  if (process.platform === "win32") {
-    try {
-      const k = spawn("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      // taskkill could not be started, or ran and failed (a setup that denies the tree kill): end at least the child itself.
-      k.on("error", () => p.kill());
-      k.on("exit", (code) => {
-        if (code !== 0) p.kill();
-      });
-      return;
-    } catch {
-      /* fall back to killing the child itself */
-    }
-    p.kill();
-  } else p.kill(signal);
-}
-
-/** Programs `exec` has started that are still running. */
-const running = new Set<ChildProcess>();
-let ownGroups = false;
-/** Set by `killChildren`: this process is about to end, so `exec` starts nothing more (a retry, say). */
-let quitting = false;
-/** How long `killChildren` lets programs end by themselves before it kills them. */
-const QUIT_GRACE_MS = 1500;
-
-/**
- * From now on a Ctrl+C in the terminal reaches clipsfarm alone. By default the terminal also sends it to every program
- * clipsfarm started, which would end a render that is meant to finish. Whoever calls this must stop those programs with
- * `killChildren` when it quits early, and call this before it starts any. Does nothing on Windows, where such a program
- * would open a window of its own.
- */
-export function shieldChildren(): void {
-  ownGroups = process.platform !== "win32";
-}
-
-/**
- * For a process about to end: stops every program `exec` is running and, after `shieldChildren` or on Windows, what those
- * started themselves (yt-dlp runs ffmpeg). SIGTERM first, then SIGKILL for whatever is still there a moment later.
- */
-export async function killChildren(): Promise<void> {
-  quitting = true;
-  /** Sends the signal (0 only asks) and says whether anything was left to get it. */
-  const send = (p: ChildProcess, signal: NodeJS.Signals | 0): boolean => {
-    if (ownGroups) {
-      try {
-        return process.kill(-p.pid!, signal);
-      } catch {
-        return false;
-      }
-    }
-    if (p.exitCode !== null || p.signalCode !== null) return false;
-    if (signal) killTree(p, signal);
-    return true;
-  };
-  const left = [...running].filter((p) => send(p, "SIGTERM"));
-  const until = Date.now() + QUIT_GRACE_MS;
-  while (Date.now() < until && left.some((p) => send(p, 0))) await new Promise((r) => setTimeout(r, 25));
-  for (const p of left) send(p, "SIGKILL");
-}
-
-/**
  * Ends the process once everything printed has been handed over: `process.exit()` alone drops what a pipe has not taken
  * yet. A reader that keeps the pipe open and takes nothing is waited for at most `limitMs`.
  */
@@ -357,10 +293,9 @@ export async function exec(
   if (signal?.aborted) throw cancelled();
   // yt-dlp, ffmpeg and ffprobe run from the managed copy or the PATH copy, whichever tools.ts picks.
   const bin = isToolName(cmd) ? await abandonOnAbort(resolveTool(cmd), signal, () => true, cancelled) : cmd;
-  if (signal?.aborted || quitting) throw cancelled();
+  if (signal?.aborted) throw cancelled();
   return new Promise((resolve, reject) => {
-    const p = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], detached: ownGroups });
-    if (p.pid !== undefined) running.add(p);
+    const p = startProgram(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     let exited = false;
@@ -404,7 +339,6 @@ export async function exec(
     });
     p.on("exit", () => {
       exited = true;
-      running.delete(p);
       if (stopping) settleStopped();
     });
     p.on("close", (code) => {
@@ -800,8 +734,8 @@ async function cutClip(job: ClipJob, outDir: string, taken?: Set<string>): Promi
     const output = plainOutput(job, info, outDir, `${formatTime(start)}-${formatTime(end)}`, moment, taken);
     const h = job.maxHeight ?? 1080;
 
-    const finalPath = await withOutput(output, (finalPath) => limiter.run(async () => {
-      const raw = job.vertical ? finalPath.replace(/\.mp4$/, ".src.mp4") : finalPath;
+    const finalPath = await withOutput(output, (file) => limiter.run(async () => {
+      const raw = job.vertical ? file.replace(/\.mp4$/, ".src.mp4") : file;
       await withRetry(() => ytdlp([
         "--no-playlist",
         "--no-warnings",
@@ -818,20 +752,13 @@ async function cutClip(job: ClipJob, outDir: string, taken?: Set<string>): Promi
         raw,
         job.url,
       ]));
-      if (job.vertical) {
-        const rendered = finalPath + ".tmp.mp4";
-        try {
-          await exec("ffmpeg", [
-            "-y", "-loglevel", "error", "-i", raw,
-            "-vf", VERTICAL_FILTER,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "copy",
-            rendered,
-          ]);
-          await rename(rendered, finalPath);
-        } finally {
-          await Promise.all([rm(raw, { force: true }), rm(rendered, { force: true })]);
-        }
-      }
+      if (job.vertical)
+        await exec("ffmpeg", [
+          "-y", "-loglevel", "error", "-i", raw,
+          "-vf", VERTICAL_FILTER,
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "copy",
+          file,
+        ]);
     }));
 
     const { size } = await stat(finalPath);
@@ -855,23 +782,32 @@ async function cutClip(job: ClipJob, outDir: string, taken?: Set<string>): Promi
 const VERTICAL_FILTER = "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
 
 const laterBy = (iso: string, sec: number) => new Date(Math.round(Date.parse(iso) + sec * 1000)).toISOString();
+/** Tenths of a second, by way of whole milliseconds so that 20.25 and 20.249999999999996 are one time. */
+const tenths = (sec: number) => Math.round(Math.round(sec * 1000) / 100);
 
 type Moment = Pick<ClipResult, "sourceStart" | "durationSec" | "live" | "leadIn">;
 
 /**
- * What makes two clips the same: the video and the moment, however the job wrote them (youtu.be or youtube.com, "1:23" or
- * 83). For a live stream that is the wall clock, since "the last minute" is another moment each time it is asked for.
+ * What makes two clips the same: the video and the moment to a tenth of a second, however the job wrote them (youtu.be or
+ * youtube.com, "1:23" or 83). For a live stream that is the wall clock, since "the last minute" is another moment each time.
  */
 export function clipKey(r: Moment & Pick<ClipResult, "job" | "videoId">): unknown[] {
   const id = r.videoId ?? r.job.url;
-  if (!r.live) return [id, r.sourceStart, r.durationSec];
+  const start = r.sourceStart ?? 0;
+  if (!r.live) return [id, tenths(start), tenths(start + (r.durationSec ?? 0))];
   // A stream that gives no wall clock has no moment to recognise later: every clip of it is a new one.
-  return [id, r.live.from ? laterBy(r.live.from, r.leadIn ?? 0) : randomUUID(), r.live.to];
+  if (!r.live.from || !r.live.to) return [id, randomUUID()];
+  return [id, tenths(Date.parse(r.live.from) / 1000 + (r.leadIn ?? 0)), tenths(Date.parse(r.live.to) / 1000)];
+}
+
+/** What a job asks for besides the video and the moment. */
+export function clipOptions<T extends Partial<Pick<ClipJob, "url" | "start" | "end">>>({ url: _url, start: _start, end: _end, ...options }: T) {
+  return options;
 }
 
 function plainOutput(job: ClipJob, info: RawInfo, outDir: string, range: string, moment: Moment, taken?: Set<string>): OutputRequest {
   const clip = clipKey({ ...moment, job, videoId: info.id });
-  return { dir: outDir, name: slug(job.label ?? `${info.id}_${range}`), ending: `${job.vertical ? "_vertical" : ""}.mp4`, clip, job, taken };
+  return { dir: outDir, name: slug(job.label ?? `${info.id}_${range}`), ending: `${job.vertical ? "_vertical" : ""}.mp4`, clip, options: clipOptions(job), taken };
 }
 
 // ---------- live streams ----------
@@ -1021,7 +957,7 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
   const stamp = (wall(from) ?? `${Date.now()}`).replace(/[:.]/g, "-").slice(0, 19);
   const output = plainOutput(job, info, outDir, `live-${stamp}`, moment, taken);
 
-  const finalPath = await withOutput(output, (finalPath) => limiter.run(async () => {
+  const finalPath = await withOutput(output, (file) => limiter.run(async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "clipsfarm-"));
     try {
       const vFile = path.join(tmp, "v.ts");
@@ -1039,9 +975,8 @@ async function createLiveClip(job: ClipJob, info: RawInfo, outDir: string, t0: n
         ...(reencode ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"] : ["-c:v", "copy"]),
         "-c:a", "aac", "-b:a", "160k",
         "-movflags", "+faststart",
-        `${finalPath}.part.mp4`,
+        file,
       ]);
-      await rename(`${finalPath}.part.mp4`, finalPath);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -1127,10 +1062,10 @@ export async function createViralClip(job: ClipJob, outDir: string, extras: Vira
 
     const at = base.sourceStart !== undefined ? formatTime(base.sourceStart) : base.live?.from ?? String(Date.now());
     const name = slug(job.label ?? `${(base.videoTitle ?? "clip").slice(0, 40)}-${at}`);
-    const output = { dir: outDir, name, ending: "_viral.mp4", clip: clipKey(base), job, taken: extras.taken };
-    const dest = await withOutput(output, async (dest) => {
+    const output = { dir: outDir, name, ending: "_viral.mp4", clip: clipKey(base), options: clipOptions(job), taken: extras.taken };
+    const dest = await withOutput(output, async (file) => {
       const rendered = await limiter.run(() =>
-        renderViral(base.path!, dest, words, {
+        renderViral(base.path!, file, words, {
           title: job.title ?? base.videoTitle,
           captions: job.captions,
           background: job.background,

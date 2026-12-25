@@ -31,6 +31,13 @@ function start(scenario: string, into = "") {
   mkdirSync(bin);
   writeFileSync(path.join(bin, "yt-dlp"), STUBBORN, { mode: 0o755 });
   writeFileSync(path.join(bin, "taskkill"), TASKKILL, { mode: 0o755 });
+  // The same stubborn program as the `claude` command and, in one scenario, as clipsfarm's own yt-dlp, which then hangs when asked for its version.
+  const hangs = `#!/bin/sh\nexec sh '${path.join(bin, "yt-dlp")}' hang\n`;
+  writeFileSync(path.join(bin, "claude"), hangs, { mode: 0o755 });
+  if (scenario === "lookup-versions") {
+    mkdirSync(path.join(dir, "home", "bin"), { recursive: true });
+    writeFileSync(path.join(dir, "home", "bin", "yt-dlp"), hangs, { mode: 0o755 });
+  }
   const command = `'${process.execPath}' --import tsx test/fixtures/live-cli.ts ${scenario} '${dir}'`;
   const p = spawn("sh", ["-c", into ? `${command} | ${into}` : `exec ${command}`], {
     detached: true,
@@ -145,6 +152,36 @@ describe("clipsfarm live ends without losing work", { concurrency: 3 }, () => {
     r.ctrlC();
     assert.equal(await r.closed, 130, r.out());
     assert.deepEqual(await r.left(), []);
+    r.clean();
+  });
+
+  test("SIGTERM also ends the AI picker's claude", { skip }, async () => {
+    const r = start("claude");
+    r.read();
+    await r.stubborn(1);
+    r.kill("SIGTERM");
+    assert.equal(await r.closed, 143, r.out());
+    assert.deepEqual(await r.left(), []);
+    r.clean();
+  });
+
+  test("Ctrl+C while yt-dlp is asked for its version ends that yt-dlp too", { skip }, async () => {
+    const r = start("lookup-versions");
+    r.read();
+    await r.stubborn(1);
+    r.ctrlC();
+    assert.equal(await r.closed, 130, r.out());
+    assert.deepEqual(await r.left(), []);
+    r.clean();
+  });
+
+  test("a program left running by one that has ended is stopped when the command ends", { skip }, async () => {
+    const r = start("leftover");
+    r.read();
+    assert.equal(await r.closed, 0, r.out());
+    await r.stubborn(1);
+    assert.deepEqual(await r.left(), []);
+    assert.match(r.out(), /1 clip made/);
     r.clean();
   });
 
