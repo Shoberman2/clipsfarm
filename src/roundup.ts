@@ -15,6 +15,8 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   checkLength,
+  clipKey,
+  clipOptions,
   createViralClip,
   creditLine,
   exec,
@@ -27,6 +29,7 @@ import {
   type ViralExtras,
 } from "./core.js";
 import type { Batch } from "./mcp.js";
+import { withOutput } from "./output.js";
 import { makePreview } from "./preview.js";
 import { mediaInfo, type MediaInfo } from "./tools.js";
 import { videoEncoder } from "./viral.js";
@@ -277,9 +280,11 @@ export async function createRoundup(job: RoundupJob, outDir: string, deps: Round
     if (total > MAX_ROUNDUP_SEC + 0.5) return fail(job, t0, `The parts add up to ${Math.round(total)}s; a roundup can be at most ${MAX_ROUNDUP_SEC}s. Shorten or drop some.`);
     const offsets = startOffsets(durations);
 
-    const dest = path.resolve(outDir, `${slug(job.label ?? job.title)}_roundup.mp4`);
     const warnings: string[] = parts.flatMap((r, i) => (r.warnings ?? []).map((w) => `Segment ${i + 1}: ${w}`));
-    warnings.push(...(await limiter.run(() => joinParts(files, durations, dest, deps))));
+    const output = { dir: outDir, name: slug(job.label ?? job.title), ending: "_roundup.mp4", clip: parts.map((r) => clipKey(r)), options: { ...job, segments: job.segments.map(clipOptions) } };
+    const dest = await withOutput(output, async (file) => {
+      warnings.push(...(await limiter.run(() => joinParts(files, durations, file, deps))));
+    });
 
     const segments: RoundupSegmentInfo[] = parts.map((r, i) => ({
       url: job.segments[i].url,

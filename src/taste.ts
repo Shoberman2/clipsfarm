@@ -6,13 +6,13 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { limiter, withRetry, ytdlp, type ClipResult, type TranscriptSegment } from "./core.js";
 import { HOME } from "./env.js";
-import { withLock, writeFileAtomic } from "./lock.js";
+import { readSaved, withLock, writeFileAtomic } from "./lock.js";
 import { previewPathFor } from "./preview.js";
 import type { InboxItem } from "./watch.js";
 
@@ -205,15 +205,19 @@ export function countEntries(entries: TasteEntry[]): TasteCounts {
 }
 
 /** Tolerant parse of taste.json: a missing, broken or older file gives what can be used. */
-export function parseTasteFile(text: string | undefined): TasteEntry[] {
-  if (!text) return [];
+export const parseTasteFile = (text: string | undefined): TasteEntry[] => readTaste(text).entries;
+
+/** The usable entries, and whether anything else was in the file. */
+function readTaste(text: string | undefined): { entries: TasteEntry[]; damaged: boolean } {
+  if (!text?.trim()) return { entries: [], damaged: false };
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch {
-    return [];
+    return { entries: [], damaged: true };
   }
-  const list = Array.isArray(raw) ? raw : Array.isArray((raw as { entries?: unknown })?.entries) ? (raw as { entries: unknown[] }).entries : [];
+  const list = Array.isArray(raw) ? raw : (raw as { entries?: unknown } | null)?.entries;
+  if (!Array.isArray(list)) return { entries: [], damaged: true };
   const out: TasteEntry[] = [];
   for (const r of list) {
     if (!r || typeof r !== "object") continue;
@@ -228,7 +232,7 @@ export function parseTasteFile(text: string | undefined): TasteEntry[] {
       decision: e.decision === "keep" || e.decision === "kill" ? e.decision : undefined,
     });
   }
-  return out;
+  return { entries: out, damaged: out.length < list.length };
 }
 
 /** The public view count of a posted clip: one `yt-dlp -J` read, works for YouTube, TikTok, Instagram, X and others. */
@@ -247,25 +251,25 @@ export function createTasteStore(opts: { home?: string; fetchViews?: (url: strin
   const now = opts.now ?? Date.now;
   const known = new Map<string, ClipResult>();
 
-  const read = async () => parseTasteFile(await readFile(file, "utf8").catch(() => undefined));
+  const read = async () => parseTasteFile(await readSaved(file));
 
   async function update<T>(fn: (entries: TasteEntry[]) => T | Promise<T>): Promise<T> {
     return withLock(home, "taste", async () => {
-      const text = await readFile(file, "utf8").catch(() => undefined);
-      let entries = parseTasteFile(text);
-      // A file that exists but isn't JSON is kept aside, never silently overwritten.
-      if (text?.trim()) {
-        try {
-          JSON.parse(text);
-        } catch {
-          await rename(file, `${file}.corrupt`).catch(() => {});
-        }
-      }
+      const { entries: saved, damaged } = readTaste(await readSaved(file));
+      const usable = saved.length;
+      let entries = saved;
       const result = await fn(entries);
       const undecided = entries.filter((e) => !e.decision);
       if (undecided.length > MAX_UNDECIDED) {
         const drop = new Set(undecided.slice(0, undecided.length - MAX_UNDECIDED).map((e) => e.id));
         entries = entries.filter((e) => !drop.has(e.id));
+      }
+      // What can't be used is about to be left out of the file: keep the file as it was, never silently overwrite it.
+      if (damaged) {
+        let kept = `${file}.corrupt`;
+        for (let n = 2; existsSync(kept); n++) kept = `${file}.corrupt-${n}`;
+        await copyFile(file, kept);
+        console.error(`${file} was damaged: clipsfarm goes on with the ${usable} clips it could read. The file as it was is kept in ${kept}.`);
       }
       await writeFileAtomic(file, JSON.stringify({ version: 1, entries }, null, 2));
       return result;

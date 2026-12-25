@@ -12,7 +12,6 @@
  *
  * This file must not import core.ts (core.ts imports this one).
  */
-import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, rm, unlink, writeFile } from "node:fs/promises";
@@ -20,6 +19,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { startProgram } from "./children.js";
 import { configEnv, HOME } from "./env.js";
 
 /** The slice of `fetch` this file needs, so tests can inject a fake. */
@@ -269,11 +269,17 @@ export interface ToolDeps {
 }
 
 function realRun(file: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) =>
-    execFile(file, args, { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
-      err ? reject(Object.assign(new Error(`${err.message}${stderr ? `: ${stderr.trim().split("\n").slice(-1)[0]}` : ""}`), { stderr })) : resolve(stdout),
-    ),
-  );
+  return new Promise((resolve, reject) => {
+    const p = startProgram(file, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL", windowsHide: true });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", reject);
+    // Stopped by the time limit: something it started may still hold the pipes, and `close` would wait for that.
+    p.on("exit", (_code, signal) => void (signal && (p.stdout.destroy(), p.stderr.destroy())));
+    p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`${file} exited ${code}: ${err.trim().split("\n").slice(-1)[0]}`))));
+  });
 }
 
 function detectMusl(): boolean {
@@ -642,7 +648,7 @@ export function createTools(overrides: Partial<ToolDeps> = {}) {
   async function mediaInfo(file: string): Promise<MediaInfo> {
     const bin = await resolveTool("ffmpeg");
     const text = await new Promise<string>((res, rej) => {
-      const p = spawn(bin, ["-hide_banner", "-i", file], { stdio: ["ignore", "ignore", "pipe"] });
+      const p = startProgram(bin, ["-hide_banner", "-i", file], { stdio: ["ignore", "ignore", "pipe"] });
       let err = "";
       p.stderr.on("data", (c) => (err += c));
       p.on("error", (e) => rej(new Error(`Failed to run ffmpeg: ${e.message}`)));

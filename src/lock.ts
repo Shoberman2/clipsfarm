@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -65,6 +65,19 @@ export async function writeFileAtomic(file: string, text: string): Promise<void>
   } catch (e) {
     await rm(tmp, { force: true }).catch(() => {});
     throw e;
+  }
+}
+
+/**
+ * The text of a saved file, or undefined when there is none yet. Any other failure throws: a file that can't be
+ * opened must never look like an empty one, because the next write would replace it.
+ */
+export async function readSaved(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, "utf8");
+  } catch (e) {
+    if (codeOf(e) === "ENOENT") return undefined;
+    throw new Error(`Could not open ${file} (${codeOf(e) ?? (e as Error).message}). Nothing in it was changed.`);
   }
 }
 

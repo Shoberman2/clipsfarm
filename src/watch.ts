@@ -12,7 +12,7 @@
  * Scheduling is external and stateless: `clipsfarm watch run` runs whatever is
  * due, so launchd, cron, `watch daemon` or an agent loop can all drive it.
  */
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,7 @@ import {
 import { sanitize, transcribeUrl } from "./viral.js";
 import { hasClaudeCli, MIN_SCORE, pickFromTranscript, pickWithAI, type Moment } from "./pick.js";
 import { configEnv, configuredEnvName, HOME } from "./env.js";
-import { withLock, writeFileAtomic } from "./lock.js";
+import { readSaved, withLock, writeFileAtomic } from "./lock.js";
 import { getAudienceSignals, type AudienceSignals, type Signal } from "./signals.js";
 import { addTasteEntries, entriesFromItem, excerptFor, syncViews, tasteSummary } from "./taste.js";
 
@@ -125,12 +125,21 @@ function defaultOutDir(id: string): string {
   return existsSync(current) || !existsSync(legacy) ? current : legacy;
 }
 
+/** The saved state. Only a missing file is a fresh start: anything else that can't be read stops here, so it is never written over. */
 async function load(): Promise<State> {
+  const file = STATE();
+  const text = await readSaved(file);
+  if (text === undefined) return { watches: [], seen: {}, inbox: [] };
   try {
-    return JSON.parse(await readFile(STATE(), "utf8")) as State;
+    const s = JSON.parse(text) as State;
+    if (Array.isArray(s.watches) && Array.isArray(s.inbox) && s.seen && typeof s.seen === "object" && !Array.isArray(s.seen) && Object.values(s.seen).every(Array.isArray)) return s;
   } catch {
-    return { watches: [], seen: {}, inbox: [] };
+    // Not JSON: told below.
   }
+  throw new Error(
+    `${file} is damaged, so clipsfarm can't read your watches, the videos they have seen or your inbox. ` +
+      "Nothing in it was changed, and no watch runs until this is fixed. Repair the file, or move it to another folder to start over without watches.",
+  );
 }
 
 /**
@@ -595,11 +604,14 @@ export async function runWatch(id: string): Promise<RunReport> {
   }
 
   await update((s) => {
-    s.seen[id] = [...(s.seen[id] ?? []), ...handled];
+    s.seen[id] = [...new Set([...(s.seen[id] ?? []), ...handled])];
     for (const item of newItems) {
-      const idx = s.inbox.findIndex((i) => i.watchId === id && i.videoId === item.videoId);
-      if (idx >= 0) s.inbox[idx] = item;
-      else s.inbox.push(item);
+      const same = (i: InboxItem) => i.watchId === id && i.videoId === item.videoId;
+      const idx = s.inbox.findIndex(same);
+      if (idx < 0) s.inbox.push(item);
+      // An entry that changed since this run began was written by another run, or marked by you: it stays. "Live now"
+      // always gives way, because a replay comes after it.
+      else if (s.inbox[idx].status === "live" || JSON.stringify(s.inbox[idx]) === JSON.stringify(state.inbox.find(same))) s.inbox[idx] = item;
     }
     const w = s.watches.find((x) => x.id === id);
     if (w) w.lastRunAt = new Date(now).toISOString();

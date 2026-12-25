@@ -247,8 +247,8 @@ test("a roundup of three odd parts joins without a re-encode into one 1080x1920 
   const txt = readFileSync(r.descriptionPath!, "utf8");
   assert.ok(txt.startsWith("Odd parts.\n\nSource: \"Video 0\" by Channel 0 https://www.youtube.com/watch?v=id0&t=10s\nSource: \"Video 1\" https://www.youtube.com/watch?v=id1&t=20s\nSource: \"Video 2\" by Channel 2"), txt);
   assert.ok(existsSync(r.previewPath!));
-  // nothing left behind next to the result
-  assert.deepEqual(readdirSync(out).sort(), ["three-moments-one-header_roundup.jpg", "three-moments-one-header_roundup.mp4", "three-moments-one-header_roundup.txt"]);
+  // nothing left behind next to the result, except the record of which clip has which name
+  assert.deepEqual(readdirSync(out).sort(), [".clipsfarm.json", "three-moments-one-header_roundup.jpg", "three-moments-one-header_roundup.mp4", "three-moments-one-header_roundup.txt"]);
 });
 
 test("a failed part fails the whole roundup and names it", { skip }, async () => {

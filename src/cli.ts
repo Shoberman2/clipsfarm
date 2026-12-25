@@ -2,7 +2,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createClips, formatTime, hasCommand, getTranscript, getVideoInfo, searchTranscript, type ClipJob } from "./core.js";
+import { createClips, exitWhenPrinted, formatTime, hasCommand, getTranscript, getVideoInfo, searchTranscript, type ClipJob } from "./core.js";
 import { parseFixes } from "./captions.js";
 import { parseFocus } from "./stack.js";
 import { startMcpServer } from "./mcp.js";
@@ -236,11 +236,15 @@ async function watchCmd(pos: string[], flags: Record<string, string | true>) {
     case "uninstall":
       return console.log(await w.uninstallScheduler());
     case "status":
-      return console.log((await w.schedulerStatus()).detail);
+      console.log((await w.schedulerStatus()).detail);
+      await w.listWatches(); // an installed job still does nothing when the saved watches can't be read: fail with why
+      return;
     case "daemon":
       console.log("clipsfarm watch daemon: checking every minute (Ctrl+C to stop)");
       for (;;) {
-        for (const r of await w.runDue()) console.log(`[${new Date().toISOString()}] ${r.watchId}: ${r.found} new, ${r.clipped} clips${r.errors.length ? `, ${r.errors.length} errors` : ""}`);
+        // Saved watches that can't be read may be repaired while this runs: say so and look again.
+        const reports = await w.runDue().catch((e: Error) => (console.error(`[${new Date().toISOString()}] Error: ${e.message}`), []));
+        for (const r of reports) console.log(`[${new Date().toISOString()}] ${r.watchId}: ${r.found} new, ${r.clipped} clips${r.errors.length ? `, ${r.errors.length} errors` : ""}`);
         await new Promise((r) => setTimeout(r, 60_000));
       }
     default:
@@ -295,5 +299,5 @@ async function report(results: Awaited<ReturnType<typeof createClips>>, outDir: 
 
 main().catch((e) => {
   console.error(`Error: ${e.message}`);
-  process.exit(1);
+  return exitWhenPrinted(1);
 });
