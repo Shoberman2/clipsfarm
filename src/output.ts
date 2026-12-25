@@ -5,8 +5,8 @@
  * file, and any other clip gets the next free name (`hook.mp4`, then `hook_2.mp4`).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { constants, existsSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { withLock, writeFileAtomic } from "./lock.js";
 
@@ -43,10 +43,10 @@ function pickFile({ name, ending, taken }: OutputRequest, dir: string, { clip, j
   const same = Object.keys(record).filter(
     (f) =>
       f.startsWith(name) && f.endsWith(ending) && /^(_\d+)?$/.test(f.slice(name.length, -ending.length)) &&
-      record[f].clip === clip && !taken?.has(path.join(dir, f)) && existsSync(path.join(dir, f)),
+      record[f].clip === clip && existsSync(path.join(dir, f)),
   );
   const mine = same.find((f) => record[f].job === job) ?? (same.length === 1 ? same[0] : undefined);
-  if (mine) return mine;
+  if (mine && !taken?.has(path.join(dir, mine))) return mine;
   for (let n = 1; ; n++) {
     const file = `${name}${n > 1 ? `_${n}` : ""}${ending}`;
     if (!existsSync(path.join(dir, file)) && !taken?.has(path.join(dir, file))) return file;
@@ -56,21 +56,6 @@ function pickFile({ name, ending, taken }: OutputRequest, dir: string, { clip, j
 /** For `JSON.stringify`: the fields of every object in one order, so the text does not depend on how a job was written. */
 const inOrder = (_key: string, v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v;
-
-/** The lock could not be had (a crash can hold it for two minutes). The clip is finished: it gets the first name no file has, and no record. */
-async function keepAnyway({ name, ending, taken }: OutputRequest, dir: string, finished: string, why: Error): Promise<string> {
-  for (let n = 1; existsSync(finished); n++) {
-    const full = path.join(dir, `${name}${n > 1 ? `_${n}` : ""}${ending}`);
-    try {
-      await copyFile(finished, full, constants.COPYFILE_EXCL);
-      taken?.add(full);
-      return full;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") break;
-    }
-  }
-  throw why;
-}
 
 /**
  * Runs `render` with a temporary file in the output folder, then gives the finished clip its name and returns that path.
@@ -95,7 +80,14 @@ export async function withOutput(o: OutputRequest, render: (file: string) => Pro
       // The clip is done by now, whatever happens to the record. An old one could say something wrong about this file: better none.
       await writeFileAtomic(index, JSON.stringify(record, null, 1)).catch(() => rm(index, { force: true })).catch(() => {});
       return full;
-    }).catch((e: Error) => keepAnyway(o, dir, path.join(dir, `${stem}.mp4`), e));
+    }).catch(async (e) => {
+      // The lock can't be had (a crash can hold it for two minutes). The clip is finished: it gets a name nothing else ever asks for.
+      const full = path.join(dir, `${o.name}_x${stem.slice(-6)}${o.ending}`);
+      await rename(path.join(dir, `${stem}.mp4`), full).catch(() => {
+        throw e;
+      });
+      return full;
+    });
   } finally {
     const left = (await readdir(dir).catch(() => [])).filter((f) => f.startsWith(stem));
     for (const f of left) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => {});

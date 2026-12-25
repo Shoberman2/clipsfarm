@@ -37,6 +37,12 @@ Object.assign(realDeps, {
     const file = path.join(dir, "clip.mp4");
     writeFileSync(path.join(dir, "cutting"), "");
     if (scenario === "stuck") await new Promise(() => {});
+    if (scenario === "warn") {
+      await wait(1000);
+      for (const s of [console.log, console.error]) s("a warning");
+      await wait(200);
+      console.error("another");
+    }
     if (scenario === "fails") return { ok: false, job, error: "no luck", elapsedMs: 1 };
     // Programs that end only when they are killed: one that clipsfarm started and one which that one started.
     if (scenario === "stubborn" || scenario === "windows") await exec("sh", [path.join(dir, "bin", "yt-dlp"), "both"]);

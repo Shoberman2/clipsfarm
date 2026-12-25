@@ -270,7 +270,7 @@ export interface ToolDeps {
 
 function realRun(file: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    const p = startProgram(file, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, windowsHide: true });
+    const p = startProgram(file, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL", windowsHide: true });
     let out = "";
     let err = "";
     p.stdout.on("data", (d) => (out += d));

@@ -604,8 +604,11 @@ export async function runWatch(id: string): Promise<RunReport> {
   }
 
   await update((s) => {
-    s.seen[id] = [...(s.seen[id] ?? []), ...handled];
+    // Another run of this watch may have finished first: what it found, and what was done with it since, stays.
+    const done = new Set(s.seen[id]);
+    s.seen[id] = [...new Set([...done, ...handled])];
     for (const item of newItems) {
+      if (done.has(item.status === "live" ? `live:${item.videoId}` : item.videoId)) continue;
       const idx = s.inbox.findIndex((i) => i.watchId === id && i.videoId === item.videoId);
       if (idx >= 0) s.inbox[idx] = item;
       else s.inbox.push(item);

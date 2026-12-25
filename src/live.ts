@@ -1329,6 +1329,7 @@ export async function liveCommand(pos: string[], flags: Record<string, string | 
   }
   // Whoever reads our output is gone (`| tee` ends on the same Ctrl+C). Unhandled, the next line printed would crash us with clips unfinished.
   process.stdout.on("error", () => void handle?.stop());
+  process.stderr.on("error", () => {}); // warnings go there, and may find nobody either
   await handle.done;
   const { pending } = handle.status();
   if (pending) out(`Waiting for ${pending} clip${pending === 1 ? "" : "s"} still being cut (Ctrl+C to quit now).`);

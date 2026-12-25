@@ -76,6 +76,8 @@ function start(scenario: string, into = "") {
       for (let i = 0; i < 400 && !existsSync(path.join(dir, "cutting")); i++) await pause(50);
       await pause(300);
     },
+    /** Nobody reads what the command prints any more. */
+    hangUp: () => (p.stdout.destroy(), p.stderr.destroy()),
     clean: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -233,6 +235,15 @@ describe("clipsfarm live ends without losing work", { concurrency: 3 }, () => {
     assert.equal(await new Promise((r) => p.on("exit", r)), 3);
     clearTimeout(limit);
     p.stdout.destroy();
+  });
+
+  test("a warning that nobody can read any more does not end the command with a clip unfinished", { skip }, async () => {
+    const r = start("warn");
+    await r.cutting();
+    r.hangUp();
+    assert.equal(await r.closed, 0);
+    assert.ok(r.has("recorded") && r.has("clip.mp4"));
+    r.clean();
   });
 
   test("a clip that never finishes does not keep the command open", { skip }, async () => {

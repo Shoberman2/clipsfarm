@@ -222,13 +222,24 @@ test("a record that can't be saved does not fail a finished clip", { skip }, asy
   assert.deepEqual(hidden(dir), [RECORD]);
 });
 
+test("the same version asked for twice in a batch does not take the file of another version", async () => {
+  const dir = folder("twice");
+  const batch = async (...heights: number[]) => {
+    const taken = new Set<string>();
+    for (const height of heights) await withOutput({ ...hook(dir, "a"), options: { height }, taken }, write(String(height)));
+  };
+  await batch(480, 720);
+  await batch(480, 480);
+  assert.deepEqual(clips(dir), { "hook.mp4": "480", "hook_2.mp4": "720", "hook_3.mp4": "480" });
+});
+
 // Waits out the ten seconds withOutput gives a lock: a crash can hold one for two minutes.
 test("a finished clip is kept when the folder's lock can't be had, and replaces nothing", async () => {
   const dir = folder("locked");
   await withOutput(hook(dir, "a"), write("a"));
   await withLock(dir, ".clipsfarm", async () => {
     const [again, other] = await Promise.all([withOutput(hook(dir, "a"), write("a again")), withOutput(hook(dir, "b"), write("b"))]);
-    assert.deepEqual([again, other].map((f) => path.basename(f)).sort(), ["hook_2.mp4", "hook_3.mp4"]);
+    for (const f of [again, other]) assert.match(path.basename(f), /^hook_x[0-9a-f]{6}\.mp4$/);
     assert.equal(readFileSync(again, "utf8") + readFileSync(other, "utf8"), "a againb");
   });
   assert.equal(clips(dir)["hook.mp4"], "a");
