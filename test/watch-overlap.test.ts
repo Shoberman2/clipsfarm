@@ -62,11 +62,19 @@ test("a late live search does too, although the video was live for it", { skip }
   assert.deepEqual(await overlap({ ...talks, includeLive: true }, "sp=EgJAAQ", done), [["aaaaaaaaaaa", "done", "posted"]]);
 });
 
+/** What another run saved meanwhile. */
+const saved = (changes: object) => async () => {
+  const file = path.join(home, "state.json");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...changes }));
+};
+
 test("a video another run only looked at still gets in", { skip }, async () => {
-  const looked = async () => {
-    const file = path.join(home, "state.json");
-    const state = JSON.parse(readFileSync(file, "utf8"));
-    writeFileSync(file, JSON.stringify({ ...state, seen: { talks: ["aaaaaaaaaaa"] } }));
-  };
-  assert.deepEqual((await overlap(talks, "sp=CAI", looked)).map((i) => i.slice(0, 2)), [["aaaaaaaaaaa", "needs_agent"]]);
+  const inbox = await overlap(talks, "sp=CAI", saved({ seen: { talks: ["aaaaaaaaaaa"] } }));
+  assert.deepEqual(inbox.map((i) => i.slice(0, 2)), [["aaaaaaaaaaa", "needs_agent"]]);
+});
+
+test("a replay takes the place of the live entry another run saved", { skip }, async () => {
+  const live = { watchId: "talks", videoId: "aaaaaaaaaaa", url: "u", title: "A Talk", foundAt: "2026-12-25T00:00:00Z", status: "live" };
+  const inbox = await overlap(talks, "sp=CAI", saved({ seen: { talks: ["live:aaaaaaaaaaa"] }, inbox: [live] }));
+  assert.deepEqual(inbox.map((i) => i.slice(0, 2)), [["aaaaaaaaaaa", "needs_agent"]]);
 });

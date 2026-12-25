@@ -609,8 +609,9 @@ export async function runWatch(id: string): Promise<RunReport> {
       const same = (i: InboxItem) => i.watchId === id && i.videoId === item.videoId;
       const idx = s.inbox.findIndex(same);
       if (idx < 0) s.inbox.push(item);
-      // An entry that changed since this run began was written by another run, or marked by you: it stays.
-      else if (JSON.stringify(s.inbox[idx]) === JSON.stringify(state.inbox.find(same))) s.inbox[idx] = item;
+      // An entry that changed since this run began was written by another run, or marked by you: it stays. "Live now"
+      // always gives way, because a replay comes after it.
+      else if (s.inbox[idx].status === "live" || JSON.stringify(s.inbox[idx]) === JSON.stringify(state.inbox.find(same))) s.inbox[idx] = item;
     }
     const w = s.watches.find((x) => x.id === id);
     if (w) w.lastRunAt = new Date(now).toISOString();
